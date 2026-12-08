@@ -1,0 +1,19 @@
+{
+    "logLevel": "DEBUG",
+    "logDirectory": "./logs",
+    "dataFilePath": "./data.json",
+    "listenOn": {
+        "host": "localhost",
+        "port": 51301
+    },
+    "connectTo": {
+        "client1": {
+            "host": "localhost",
+            "port": 51302
+        },
+        "client2": {
+            "host": "localhost",
+            "port": 51303
+        }
+    }
+}

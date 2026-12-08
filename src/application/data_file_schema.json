@@ -1,0 +1,51 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "/optiver/data_file.json",
+    "title": "DataFile",
+    "description": "Static data file containing pre-registered users for the exchange.",
+    "type": "object",
+    "properties": {
+        "users": {
+            "type": "array",
+            "description": "List of users who can authenticate with the exchange.",
+            "items": {
+                "$ref": "#/$defs/User"
+            }
+        }
+    },
+    "required": ["users"],
+    "additionalProperties": true,
+    "$defs": {
+        "User": {
+            "type": "object",
+            "properties": {
+                "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Unique username for authentication."
+                },
+                "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Password for authentication."
+                },
+                "full_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Full display name of the user."
+                },
+                "services": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["info", "execution", "risk_limits"]
+                    },
+                    "uniqueItems": true,
+                    "description": "Services purchased by the user. The user may only use these services."
+                }
+            },
+            "required": ["username", "password", "full_name", "services"],
+            "additionalProperties": false
+        }
+    }
+}

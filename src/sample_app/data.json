@@ -1,0 +1,10 @@
+{
+    "users": [
+        {
+            "username": "user1",
+            "password": "password1",
+            "full_name": "User One",
+            "services": ["info", "execution", "risk_limits"]
+        }
+    ]
+}

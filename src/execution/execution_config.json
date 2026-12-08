@@ -1,0 +1,15 @@
+{
+  "logLevel": "DEBUG",
+  "logDirectory": "./logs",
+  "dataFilePath": "./data.json",
+  "listenOn": {
+    "host": "localhost",
+    "port": 9100
+  },
+  "connectTo": {
+    "order_book_0": {
+      "host": "localhost",
+      "port": 9200
+    }
+  }
+}

@@ -1,0 +1,680 @@
+diff --git a/src/execution/client_handler.py b/src/execution/client_handler.py
+--- a/src/execution/client_handler.py
++++ b/src/execution/client_handler.py
+@@ -65,13 +65,15 @@
+         logger.info(f"ExecutionClientHandler created for {ip_address}")
+ 
+     def _perform_cleanup(self) -> None:
+-        """Detach the connection from ongoing work. 
++        """Detach the connection and schedule cancellation of its username's orders.
+         
+         Perform internal cleanup without invoking transport close callback.
+         
+         This is used by on_disconnect() (transport-initiated close) to avoid
+         double-closing. For intentional closes initiated by handlers, use _close_client().
+         """
++        if self.closed:
++            return
+         self.closed = True
+         logger.debug(f"Performing cleanup for {self.ip_address} (username={self.username})")
+         
+@@ -79,12 +81,15 @@
+         detached_ids = self.component.detach_client_from_pending_requests(self)
+         logger.debug(f"Detached {detached_ids} pending requests during cleanup")
+         
+-        # Detach from all trade routes
+-        detached_count = self.component.detach_client_from_routes(self)
+-        logger.debug(f"Detached from {detached_count} trade routes during cleanup")
++        # Remove notification routes; order accounting remains in live/pending state.
++        removed_count = self.component.remove_routes_for_client(self)
++        logger.debug(f"Removed {removed_count} trade routes during cleanup")
+         
+         # Clear the request queue
+         self.request_queue.clear()
++
++        if self.username is not None:
++            self.component.cancel_orders_for_user(self.username)
+ 
+     def _close_client(self) -> None:
+         """Idempotent close path: guard against recursive close calls.
+diff --git a/src/execution/component.py b/src/execution/component.py
+--- a/src/execution/component.py
++++ b/src/execution/component.py
+@@ -25,6 +25,7 @@
+     order_book_id: int
+     quantity: int
+     limit_price_units: int
++    cancel_on_ack: bool = False
+ 
+ 
+ @dataclass
+@@ -123,7 +124,7 @@
+     def register_pending_request(
+         self,
+         internal_request_id: int,
+-        client_connection: "ExecutionClientHandler",  # type: ignore
++        client_connection: Optional["ExecutionClientHandler"],  # type: ignore
+         original_request_id: int,
+         username: str,
+         context: "INSERT | CANCEL",
+@@ -174,6 +175,28 @@
+             logger.info(f"Detached {detached_count} pending requests from client")
+         
+         return detached_count
++
++    def cancel_orders_for_user(self, username: str) -> None:
++        """Cancel this user's resting orders and future remainders of pending inserts."""
++        pending_cancels = set()
++        for pending in self.pending_requests.values():
++            if pending.username != username:
++                continue
++            if isinstance(pending.context, INSERT):
++                pending.context.cancel_on_ack = True
++            elif isinstance(pending.context, CANCEL):
++                pending_cancels.add((pending.context.order_book_id, pending.context.order_id))
++
++        orders = list(self.user_to_orders.get(username, ()))
++        handler = self.order_book_handler
++        if handler is None:
++            if orders:
++                logger.error("Cannot cancel disconnected user's orders: order book unavailable")
++            return
++
++        for order_book_id, order_id in orders:
++            if (order_book_id, order_id) not in pending_cancels:
++                handler.cancel_order_on_disconnect(order_book_id, order_id)
+ 
+     # ------------------------------------------------------------------
+     # Live-order ownership tracking
+@@ -263,13 +286,14 @@
+     def cancel_live_order(self, order_book_id: int, order_id: int) -> None:
+         """Remove a live order following successful cancellation or a cancellation event.
+ 
+-        Idempotent: a no-op if the order is already gone.
++        Release exposure once and retire the terminal route when no events are awaited.
+         """
+         order_key = (order_book_id, order_id)
+         live_order = self.live_orders.get(order_key)
+-        if live_order is None:
+-            return
+-        self._remove_live_order(order_key, live_order.username)
++        if live_order is not None:
++            self._remove_live_order(order_key, live_order.username)
++        self.mark_route_terminal(order_book_id, order_id)
++        self.retire_terminal_route(order_book_id, order_id)
+         logger.debug(f"Cancelled live order: order_book_id={order_book_id}, order_id={order_id}")
+ 
+     def get_username_for_order(self, order_book_id: int, order_id: int) -> Optional[str]:
+@@ -371,18 +395,14 @@
+         
+         return False
+ 
+-    def detach_client_from_routes(self, client_connection: "ExecutionClientHandler") -> int:  # type: ignore
+-        """Clear client connection from all routes owned by this client.
+-        
+-        Returns the number of routes detached.
+-        """
+-        detached_count = 0
+-        for route in self.order_routes.values():
+-            if route.client_connection is client_connection:
+-                route.client_connection = None
+-                detached_count += 1
+-        
+-        if detached_count > 0:
+-            logger.info(f"Detached {detached_count} routes from client")
+-        
+-        return detached_count
++    def remove_routes_for_client(self, client_connection: "ExecutionClientHandler") -> int:  # type: ignore
++        """Remove this client's routes and invalidate any captured route references."""
++        order_keys = [key for key, route in self.order_routes.items()
++                      if route.client_connection is client_connection]
++        for order_key in order_keys:
++            # A trade handler may already hold this object for its second recipient.
++            self.order_routes[order_key].client_connection = None
++            del self.order_routes[order_key]
++        if order_keys:
++            logger.info(f"Removed {len(order_keys)} routes for client")
++        return len(order_keys)
+diff --git a/src/execution/order_book_handler.py b/src/execution/order_book_handler.py
+--- a/src/execution/order_book_handler.py
++++ b/src/execution/order_book_handler.py
+@@ -5,7 +5,7 @@
+ from typing import Callable
+ from connection.connection_handler import ConnectionHandler
+ from connection.ip_address import IpAddress
+-from execution.component import INSERT
++from execution.component import CANCEL, INSERT
+ from proto import common_pb2, order_book_pb2, execution_pb2
+ 
+ logger = logging.getLogger(__name__)
+@@ -114,17 +114,19 @@
+                         applied_trade_ids=set(orderbook_response.trade_ids),
+                     )
+                 
+-                # Create trade route for this order
+-                # Set terminal=True if no resting remainder (fully filled immediate)
+-                is_terminal = (remaining <= 0)
+-                self.component.create_route_for_order(
+-                    order_book_id=context.order_book_id,
+-                    order_id=orderbook_response.order_id,
+-                    username=pending_request.username,
+-                    client_connection=pending_request.client_connection,
+-                    awaiting_notification_ids=set(orderbook_response.trade_ids),
+-                    terminal=is_terminal,
+-                )
++                # Only connected recipients need a notification route.
++                if pending_request.client_connection is not None:
++                    self.component.create_route_for_order(
++                        order_book_id=context.order_book_id,
++                        order_id=orderbook_response.order_id,
++                        username=pending_request.username,
++                        client_connection=pending_request.client_connection,
++                        awaiting_notification_ids=set(orderbook_response.trade_ids),
++                        terminal=(remaining <= 0),
++                    )
++
++                if context.cancel_on_ack and remaining > 0:
++                    self.cancel_order_on_disconnect(context.order_book_id, orderbook_response.order_id)
+ 
+             # Build client response
+             client_response = execution_pb2.InsertOrderResponse(
+@@ -216,6 +218,12 @@
+                     )
+                     raise
+             else:
++                if orderbook_response.error_message:
++                    logger.warning(
++                        "Cancellation rejected for username=%s order_book_id=%s order_id=%s: %s",
++                        pending_request.username, order_book_id, order_id,
++                        orderbook_response.error_message,
++                    )
+                 logger.info(
+                     f"Skipping client delivery for cancel response (client detached) "
+                     f"(internal_id={internal_request_id})"
+@@ -240,12 +248,6 @@
+             # correlation.
+             self.component.cancel_live_order(event.order_book_id, event.order_id)
+             
+-            # Mark route terminal
+-            route = self.component.mark_route_terminal(event.order_book_id, event.order_id)
+-            if route is not None:
+-                # Retire if awaiting set is empty
+-                self.component.retire_terminal_route(event.order_book_id, event.order_id)
+-
+         except Exception:
+             logger.exception("Error handling OnOrderCancelled")
+             raise
+@@ -256,33 +258,13 @@
+         Handles trade delivery failures independently so they cannot prevent
+         delivery to the other side. Uses consistent close bookkeeping:
+         - Detaches from pending requests (don't remove, allow late responses)
+-        - Detaches from routes
++        - Removes notification routes
+         - Clears the queue
+         - Requests transport close
+         """
+         logger.error(f"Closing client due to trade delivery failure")
+         
+-        if client_connection.closed:
+-            return
+-        
+-        # Perform the same cleanup that on_disconnect does, but then request transport close
+-        client_connection.closed = True
+-        
+-        # Detach from pending requests (don't remove)
+-        detached_pending = self.component.detach_client_from_pending_requests(client_connection)
+-        logger.debug(f"Detached {detached_pending} pending requests due to trade failure")
+-        
+-        # Detach from routes
+-        detached_routes = self.component.detach_client_from_routes(client_connection)
+-        logger.debug(f"Detached from {detached_routes} routes due to trade failure")
+-        
+-        # Clear the queue
+-        client_connection.request_queue.clear()
+-        
+-        # Request transport close
+-        if not client_connection._close_callback_called:
+-            client_connection._close_callback_called = True
+-            client_connection.close_callback()
++        client_connection._close_client()
+ 
+     def _handle_on_trade(self, message: bytes) -> None:
+         """Handle OnTrade event from order book: deliver private notifications and update ownership.
+@@ -429,6 +411,21 @@
+         )
+         self.send_message(common_pb2.MessageType.ORDER_BOOK_INSERT_ORDER_REQUEST, insert_request)
+ 
++    def cancel_order_on_disconnect(self, order_book_id: int, order_id: int) -> None:
++        """Forward an internal cancellation without a client message-rate check."""
++        live_order = self.component.live_orders.get((order_book_id, order_id))
++        if live_order is None:
++            return
++        internal_request_id = self.component.get_next_internal_request_id()
++        request = order_book_pb2.CancelOrderRequest(
++            request_id=internal_request_id, order_book_id=order_book_id, order_id=order_id,
++        )
++        self.component.register_pending_request(
++            internal_request_id, None, 0, live_order.username,
++            CANCEL(order_book_id=order_book_id, order_id=order_id),
++        )
++        self.forward_cancel_to_orderbook(request, internal_request_id)
++
+     def forward_cancel_to_orderbook(
+         self, cancel_request: order_book_pb2.CancelOrderRequest, internal_request_id: int
+     ) -> None:
+diff --git a/tests/execution/test_risk_integration.py b/tests/execution/test_risk_integration.py
+--- a/tests/execution/test_risk_integration.py
++++ b/tests/execution/test_risk_integration.py
+@@ -129,12 +129,17 @@
+     def cancel_ack(self, internal_id, error=""):
+         response = book.CancelOrderResponse(request_id=internal_id, error_message=error)
+         self.handler.handle_message(common.ORDER_BOOK_CANCEL_ORDER_RESPONSE, response.SerializeToString())
+-        client = self.cancel_origins[internal_id]
+-        return None if client[0].closed else self.read(client, execution.CancelOrderResponse)
+-
+-    def cancelled(self, order_id=500):
++        client = self.cancel_origins.get(internal_id)
++        return None if client is None or client[0].closed else self.read(client, execution.CancelOrderResponse)
++
++    def read_cancel(self):
++        kind, payload = read_message(self.backend)
++        assert kind == common.ORDER_BOOK_CANCEL_ORDER_REQUEST
++        return book.CancelOrderRequest.FromString(payload)
++
++    def cancelled(self, order_id=500, order_book_id=3):
+         self.handler.handle_message(common.ORDER_BOOK_ON_ORDER_CANCELLED,
+-                                    book.OnOrderCancelled(order_book_id=3, order_id=order_id).SerializeToString())
++                                    book.OnOrderCancelled(order_book_id=order_book_id, order_id=order_id).SerializeToString())
+ 
+     def trade(self, buy=500, sell=900, quantity=4, trade_id=42, aggressor_side=common.BUY):
+         self.handler.handle_message(common.ORDER_BOOK_ON_TRADE, book.OnTrade(
+@@ -288,7 +293,7 @@
+ 
+ 
+ @pytest.mark.parametrize("before_ack", [False, True])
+-def test_disconnect_keeps_reservations_live_exposure_and_history(h, before_ack):
++def test_disconnect_keeps_exposure_until_cancellation_and_preserves_history(h, before_ack):
+     client = h.client()
+     h.set_user(client, 100, 20, 10)
+     pending = h.insert(client, 60)
+@@ -300,10 +305,22 @@
+         assert h.component.pending_requests[pending].client_connection is None
+         h.ack(pending, traded=40, trade_ids=[42])
+     assert h.manager.user_outstanding["alice"] == 20
+-    assert h.component.order_routes[(3, 500)].client_connection is None
++    assert h.component.get_route(3, 500) is None
+     reconnect = h.client()
+     h.insert(reconnect, 81, reject=True)
+     assert h.manager.message_windows["alice"].total == 2
++    automatic = h.read_cancel()
++    assert automatic.order_id == 500
++    h.trade(quantity=40)
++    assert h.component.live_orders[(3, 500)].remaining_quantity == 20
++    assert h.manager.user_outstanding["alice"] == 20
++    h.cancel_ack(automatic.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++    assert h.manager.message_windows["alice"].total == 2
++    h.insert(reconnect, 100)
+ 
+ 
+ def test_persistence_failure_does_not_publish_limits_or_reset_history(h):
+@@ -479,3 +496,242 @@
+     assert response.request_id == 0 and response.error_message
+     assert not client[0].closed
+     assert "alice" not in h.manager.message_windows
++
++
++@pytest.mark.parametrize("close_method", ["on_disconnect", "_close_client", "unknown_message"])
++def test_disconnect_cancels_username_orders_across_connections_and_instruments(h, close_method):
++    first, second, unrelated = h.client(), h.client(), h.client("bob")
++    h.set_user(first, 100, rate=2, window=10)
++    h.set_instrument(first,
++                     order_quantity_rolling_limit=risk.RollingWindowLimit(limit=10, window_in_seconds=10),
++                     order_amount_rolling_limit=risk.RollingWindowLimit(limit=10, window_in_seconds=10))
++    h.ack(h.insert(first, 5), order_id=100)
++    h.ack(h.insert(second, 7, symbol="MSFT"), order_id=101)
++    h.ack(h.insert(unrelated, 3), order_id=200)
++    first[0].request_queue.append((common.EXEC_INSERT_ORDER_REQUEST,
++                                  execution.InsertOrderRequest(request_id=99, instrument_symbol="AAPL",
++                                                               price=0.1, quantity=1).SerializeToString()))
++
++    with patch.object(first[0], "close_callback", side_effect=first[0].on_disconnect) as close_callback:
++        if close_method == "unknown_message":
++            first[0].request_queue.appendleft((9999, b""))
++            first[0]._process_queued_requests()
++        else:
++            getattr(first[0], close_method)()
++        first[0].on_disconnect()
++        first[0]._close_client()
++        assert close_callback.call_count == (0 if close_method == "on_disconnect" else 1)
++
++    cancellations = [h.read_cancel(), h.read_cancel()]
++    assert {(request.order_book_id, request.order_id) for request in cancellations} == {(3, 100), (4, 101)}
++    assert first[0].closed and not first[0].request_queue
++    assert not second[0].closed
++    assert h.component.get_route(3, 100) is None
++    assert h.component.order_routes[(4, 101)].client_connection is second[0]
++    assert h.manager.user_outstanding["alice"] == 12
++    assert h.manager.message_windows["alice"].total == 2
++    for request in cancellations:
++        assert h.component.pending_requests[request.request_id].client_connection is None
++        h.cancel_ack(request.request_id)
++    assert set(h.component.live_orders) == {(3, 200)}
++    assert set(h.component.order_routes) == {(3, 200)}
++    assert "alice" not in h.component.user_to_orders
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.user_outstanding["bob"] == 3
++    assert h.manager.quantity_windows[("alice", "AAPL")].total == 5
++    assert h.manager.amount_windows[("alice", "AAPL")].total == 5000
++    assert not h.component.pending_requests
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++
++
++@pytest.mark.parametrize("traded,error", [(0, ""), (4, ""), (10, ""), (0, "book rejection")])
++def test_disconnect_cancels_late_insert_remainder_without_affecting_new_session_orders(h, traded, error):
++    old = h.client()
++    pending = h.insert(old, 10)
++    old[0].on_disconnect()
++    assert h.component.pending_requests[pending].context.cancel_on_ack
++    assert h.component.pending_requests[pending].client_connection is None
++    reconnect = h.client()
++    new_pending = h.insert(reconnect, 2)
++    assert not h.component.pending_requests[new_pending].context.cancel_on_ack
++
++    h.ack(pending, order_id=500, traded=traded, trade_ids=[42] if traded else [], error=error)
++    assert h.component.get_route(3, 500) is None
++    remainder = 0 if error else 10 - traded
++    if remainder:
++        automatic = h.read_cancel()
++        assert automatic.order_id == 500
++        assert h.manager.user_outstanding["alice"] == remainder + 2
++        h.cancel_ack(automatic.request_id)
++    if traded:
++        h.trade(quantity=traded)
++    h.ack(new_pending, order_id=501)
++    assert set(h.component.live_orders) == {(3, 501)}
++    assert set(h.component.order_routes) == {(3, 501)}
++    assert h.manager.user_outstanding["alice"] == 2
++    assert not h.component.pending_requests
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++    with pytest.raises(socket.timeout):
++        read_message(reconnect[1])
++
++
++def test_disconnect_reuses_existing_client_cancellation(h):
++    client = h.client()
++    h.ack(h.insert(client, 10))
++    pending = h.cancel(client)
++    client[0].on_disconnect()
++    assert set(h.component.pending_requests) == {pending}
++    assert h.manager.user_outstanding["alice"] == 10
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++    h.cancel_ack(pending)
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++
++
++@pytest.mark.parametrize("event_first", [False, True])
++@pytest.mark.parametrize("fill", [0, 4])
++def test_disconnect_cancel_releases_only_remaining_exposure_in_either_event_order(h, event_first, fill):
++    client = h.client()
++    h.ack(h.insert(client, 10, 0.1 + 0.2))
++    client[0].on_disconnect()
++    cancellation = h.read_cancel()
++    if fill:
++        h.trade(quantity=fill)
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == (10 - fill) * 3000
++    if event_first:
++        h.cancelled()
++        assert cancellation.request_id in h.component.pending_requests
++    h.cancel_ack(cancellation.request_id)
++    h.cancelled()
++    h.cancel_ack(cancellation.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++
++
++def test_full_fill_before_disconnect_cancel_rejection_does_not_release_twice(h):
++    client = h.client()
++    h.ack(h.insert(client, 10))
++    client[0].on_disconnect()
++    cancellation = h.read_cancel()
++    h.trade(quantity=10)
++    assert cancellation.request_id in h.component.pending_requests
++    assert h.manager.user_outstanding["alice"] == 0
++    h.cancel_ack(cancellation.request_id, error="order already filled")
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++
++
++def test_disconnect_cancel_rejection_retains_order_and_risk(h, caplog):
++    client = h.client()
++    h.set_user(client, 10)
++    h.ack(h.insert(client, 10))
++    client[0].on_disconnect()
++    cancellation = h.read_cancel()
++    h.cancel_ack(cancellation.request_id, error="cancellation failed")
++    assert h.component.live_orders[(3, 500)].remaining_quantity == 10
++    assert h.component.get_route(3, 500) is None
++    assert h.manager.user_outstanding["alice"] == 10
++    assert "cancellation failed" in caplog.text
++    assert not h.component.pending_requests
++    reconnect = h.client()
++    h.insert(reconnect, 1, reject=True)
++
++
++def test_trade_delivery_failure_cancels_users_other_resting_orders(h):
++    maker, taker = h.client(), h.client("bob")
++    h.ack(h.insert(maker, 6, side=common.SELL), order_id=100)
++    h.ack(h.insert(maker, 3, symbol="MSFT"), order_id=101)
++    h.ack(h.insert(taker, 3), order_id=500, traded=3, trade_ids=[42])
++    with patch.object(maker[0], "send_message", side_effect=ConnectionError("maker disconnected")):
++        h.trade(buy=500, sell=100, quantity=3)
++    assert h.read(taker, execution.OnTrade).order_id == 500
++    assert maker[0].closed and not taker[0].closed
++    cancellations = [h.read_cancel(), h.read_cancel()]
++    assert {(request.order_book_id, request.order_id) for request in cancellations} == {(3, 100), (4, 101)}
++    assert h.manager.user_outstanding["alice"] == 6
++    for request in cancellations:
++        h.cancel_ack(request.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++
++
++def test_disconnect_marks_other_connections_pending_inserts_for_same_username(h):
++    closing, active, unrelated = h.client(), h.client(), h.client("bob")
++    own_pending = h.insert(active, 6)
++    other_pending = h.insert(unrelated, 7)
++    closing[0].on_disconnect()
++    assert h.component.pending_requests[own_pending].context.cancel_on_ack
++    assert not h.component.pending_requests[other_pending].context.cancel_on_ack
++    assert h.component.pending_requests[own_pending].client_connection is active[0]
++    assert not h.ack(own_pending, order_id=500).error_message
++    automatic = h.read_cancel()
++    assert automatic.order_id == 500
++    h.cancel_ack(automatic.request_id)
++    h.ack(other_pending, order_id=600)
++    assert set(h.component.live_orders) == {(3, 600)}
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.user_outstanding["bob"] == 7
++
++
++@pytest.mark.parametrize("aggressor_side", [common.BUY, common.SELL])
++def test_shared_connection_trade_failure_invalidates_both_captured_routes(h, aggressor_side):
++    client = h.client()
++    maker_side = common.SELL if aggressor_side == common.BUY else common.BUY
++    h.ack(h.insert(client, 6, 0.2, side=maker_side), order_id=100)
++    h.ack(h.insert(client, 10, 0.2, side=aggressor_side), order_id=500,
++          traded=4, trade_ids=[42])
++    maker_route = h.component.get_route(3, 100)
++    taker_route = h.component.get_route(3, 500)
++
++    with patch.object(client[0], "send_message", side_effect=ConnectionError("connection failed")) as send:
++        h.trade(buy=500 if aggressor_side == common.BUY else 100,
++                sell=100 if aggressor_side == common.BUY else 500,
++                quantity=4, aggressor_side=aggressor_side)
++        assert send.call_count == 1
++
++    assert maker_route.client_connection is None
++    assert taker_route.client_connection is None
++    assert not h.component.order_routes
++    assert h.component.live_orders[(3, 100)].remaining_quantity == 2
++    assert h.component.live_orders[(3, 500)].remaining_quantity == 6
++    assert h.manager.user_outstanding["alice"] == 8
++    cancellations = [h.read_cancel(), h.read_cancel()]
++    assert {request.order_id for request in cancellations} == {100, 500}
++    for cancellation in cancellations:
++        h.cancel_ack(cancellation.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.pending_requests
++
++
++def test_removed_full_fill_route_does_not_block_multiple_counterparty_notifications(h):
++    first, second, taker = h.client(), h.client("bob"), h.client("exec_only")
++    h.ack(h.insert(first, 3, side=common.SELL), order_id=100)
++    h.ack(h.insert(second, 2, side=common.SELL), order_id=200)
++    h.ack(h.insert(taker, 5), order_id=500, traded=5, trade_ids=[42, 43])
++    route = h.component.get_route(3, 500)
++    assert route.awaiting_notification_ids == {42, 43}
++    taker[0].on_disconnect()
++    assert h.component.get_route(3, 500) is None
++    assert route.client_connection is None
++
++    with patch.object(taker[0], "send_message", side_effect=AssertionError("closed recipient")) as send:
++        h.trade(buy=500, sell=100, quantity=3, trade_id=42)
++        h.trade(buy=500, sell=200, quantity=2, trade_id=43)
++        send.assert_not_called()
++    assert h.read(first, execution.OnTrade).quantity == 3
++    assert h.read(second, execution.OnTrade).quantity == 2
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++    assert all(quantity == 0 for quantity in h.manager.user_outstanding.values())
+diff --git a/tests/execution/test_risk_tcp.py b/tests/execution/test_risk_tcp.py
+--- a/tests/execution/test_risk_tcp.py
++++ b/tests/execution/test_risk_tcp.py
+@@ -207,3 +207,38 @@
+     by_id = {response.request_id: response for response in replies}
+     assert not by_id[3].error_message
+     assert by_id[4].error_message
++
++
++@pytest.mark.parametrize("close_method", ["socket", "unknown_message"])
++def test_real_disconnect_cancels_resting_order_and_restores_capacity(exchange, close_method):
++    alice, new_client, _users, process = exchange
++    _set_instrument(alice, 0.3)
++    original = _insert(alice, 3, 3)
++    assert not original.error_message
++    if close_method == "unknown_message":
++        alice.send(9999, b"")
++        assert alice.sock.recv(1) == b""
++    alice.sock.close()
++
++    reconnect = new_client()
++    deadline = time.monotonic() + 3
++    request_id = 10
++    while True:
++        replacement = _insert(reconnect, request_id, 3)
++        if not replacement.error_message:
++            break
++        assert time.monotonic() < deadline, "Disconnect cancellation did not restore risk capacity"
++        request_id += 1
++        time.sleep(0.01)
++    assert replacement.order_id != original.order_id
++
++    bob = new_client("bob")
++    incoming = _insert(bob, 100, 4, common.SELL)
++    assert not incoming.error_message
++    assert incoming.traded_quantity == 3
++    maker_trade = reconnect.read(common.EXEC_ON_TRADE, execution.OnTrade)
++    taker_trade = bob.read(common.EXEC_ON_TRADE, execution.OnTrade)
++    assert maker_trade.order_id == replacement.order_id
++    assert maker_trade.quantity == taker_trade.quantity == 3
++    assert not maker_trade.is_aggressive and taker_trade.is_aggressive
++    assert process.poll() is None
+diff --git a/tests/execution/test_component.py b/tests/execution/test_component.py
+--- a/tests/execution/test_component.py
++++ b/tests/execution/test_component.py
+@@ -418,8 +418,8 @@
+         route = self.component.get_route(10, 1)
+         self.assertIsNotNone(route)
+ 
+-    def test_detach_client_from_routes(self) -> None:
+-        """Test detaching a client from all its routes."""
++    def test_remove_routes_for_client(self) -> None:
++        """Remove owned routes while invalidating captured references and preserving others."""
+         class MockClient:
+             pass
+         
+@@ -440,15 +440,16 @@
+             client_connection=client2, awaiting_notification_ids={102}, terminal=False,
+         )
+         
+-        # Detach client1
+-        detached = self.component.detach_client_from_routes(client1)
+-        self.assertEqual(detached, 2)
+-        
+-        # Verify client1's routes are detached
++        # Capture the references a trade handler could already be holding.
+         route1 = self.component.get_route(10, 1)
+         route2 = self.component.get_route(10, 2)
++        removed = self.component.remove_routes_for_client(client1)
++        self.assertEqual(removed, 2)
++        self.assertIsNone(self.component.get_route(10, 1))
++        self.assertIsNone(self.component.get_route(10, 2))
+         self.assertIsNone(route1.client_connection)
+         self.assertIsNone(route2.client_connection)
++        self.assertEqual(self.component.remove_routes_for_client(client1), 0)
+         
+         # Verify client2's route is not affected
+         route3 = self.component.get_route(10, 3)
+diff --git a/tests/execution/test_integration.py b/tests/execution/test_integration.py
+--- a/tests/execution/test_integration.py
++++ b/tests/execution/test_integration.py
+@@ -1329,11 +1329,8 @@
+             order_ids_seen.add(on_trade.order_id)
+         self.assertEqual(order_ids_seen, {1000, 2000})
+ 
+-    def test_detached_client_skips_delivery_counterparty_notified_route_retires(self) -> None:
+-        """A client disconnected before its trade event receives no write;
+-        the connected counterparty is still notified; a terminal route
+-        retires once its immediate event is consumed even for the
+-        detached side."""
++    def test_disconnected_client_route_removed_counterparty_still_notified(self) -> None:
++        """Removing a disconnected recipient's route preserves counterparty delivery."""
+         buyer_sock, buyer_handler = self._make_client("buyer")
+         seller_sock, seller_handler = self._make_client("seller")
+ 
+@@ -1345,7 +1342,7 @@
+ 
+         # Disconnect the buyer before its trade event arrives.
+         buyer_handler._perform_cleanup()
+-        self.assertIsNone(self.component.get_route(7, 2000).client_connection)
++        self.assertIsNone(self.component.get_route(7, 2000))
+ 
+         self._send_on_trade(
+             order_book_id=7,
+@@ -1364,8 +1361,7 @@
+         seller_trades = [m for m in _read_all_messages(seller_sock) if m[0] == common_pb2.MessageType.EXEC_ON_TRADE]
+         self.assertEqual(len(seller_trades), 1)
+ 
+-        # Terminal buyer route retires: its only immediate event (70) was consumed
+-        # even though delivery was skipped for the detached client.
++        # Processing the late trade must not recreate the disconnected buyer's route.
+         self.assertIsNone(self.component.get_route(7, 2000))
+ 
+     def test_recipient_send_failure_consumes_awaiting_id_and_does_not_block_other_side(self) -> None:

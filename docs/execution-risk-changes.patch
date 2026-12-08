@@ -1,0 +1,2771 @@
+diff --git a/.gitignore b/.gitignore
+--- a/.gitignore
++++ b/.gitignore
+@@ -73,4 +73,7 @@
+ Thumbs.db
+ 
+ # Project-specific
+-*.log
+\ No newline at end of file
++*.log
++
++# Local risk implementation baseline, test dependencies and validation artifacts
++.codex/risk-implementation/
+diff --git a/deployment_config.json b/deployment_config.json
+--- a/deployment_config.json
++++ b/deployment_config.json
+@@ -67,7 +67,8 @@
+       "name": "execution",
+       "packageName": "execution-app",
+       "protocols": [
+-        "execution"
++        "execution",
++        "risk_limits"
+       ],
+       "authRequired": true,
+       "config": {
+@@ -90,6 +91,7 @@
+   "systemTests": [
+     "order_book",
+     "execution",
++    "risk_limits",
+     "info"
+   ],
+   "runPerformanceTests": false
+diff --git a/src/application/data_file_schema.json b/src/application/data_file_schema.json
+--- a/src/application/data_file_schema.json
++++ b/src/application/data_file_schema.json
+@@ -11,9 +11,14 @@
+             "items": {
+                 "$ref": "#/$defs/User"
+             }
++        },
++        "risk_limits": {
++            "$ref": "#/$defs/RiskConfiguration"
+         }
+     },
+-    "required": ["users"],
++    "required": [
++        "users"
++    ],
+     "additionalProperties": true,
+     "$defs": {
+         "User": {
+@@ -38,13 +43,150 @@
+                     "type": "array",
+                     "items": {
+                         "type": "string",
+-                        "enum": ["info", "execution", "risk_limits"]
++                        "enum": [
++                            "info",
++                            "execution",
++                            "risk_limits"
++                        ]
+                     },
+                     "uniqueItems": true,
+                     "description": "Services purchased by the user. The user may only use these services."
+                 }
+             },
+-            "required": ["username", "password", "full_name", "services"],
++            "required": [
++                "username",
++                "password",
++                "full_name",
++                "services"
++            ],
++            "additionalProperties": false
++        },
++        "RollingRiskLimit": {
++            "type": "object",
++            "properties": {
++                "limit": {
++                    "type": "integer",
++                    "minimum": 0,
++                    "maximum": 2147483647
++                },
++                "window_in_seconds": {
++                    "type": "integer",
++                    "minimum": 0,
++                    "maximum": 2147483647
++                }
++            },
++            "required": [
++                "limit",
++                "window_in_seconds"
++            ],
++            "additionalProperties": false,
++            "allOf": [
++                {
++                    "if": {
++                        "properties": {
++                            "limit": {
++                                "minimum": 1
++                            }
++                        }
++                    },
++                    "then": {
++                        "properties": {
++                            "window_in_seconds": {
++                                "minimum": 1
++                            }
++                        }
++                    }
++                }
++            ]
++        },
++        "UserRiskLimits": {
++            "type": "object",
++            "properties": {
++                "max_outstanding_quantity": {
++                    "type": "integer",
++                    "minimum": 0,
++                    "maximum": 9223372036854775807
++                },
++                "message_rate_rolling_limit": {
++                    "$ref": "#/$defs/RollingRiskLimit"
++                }
++            },
++            "required": [
++                "max_outstanding_quantity",
++                "message_rate_rolling_limit"
++            ],
++            "additionalProperties": false
++        },
++        "InstrumentRiskLimits": {
++            "type": "object",
++            "properties": {
++                "max_outstanding_quantity": {
++                    "type": "integer",
++                    "minimum": 0,
++                    "maximum": 9223372036854775807
++                },
++                "max_outstanding_amount_units": {
++                    "type": "integer",
++                    "minimum": 0
++                },
++                "order_quantity_rolling_limit": {
++                    "$ref": "#/$defs/RollingRiskLimit"
++                },
++                "order_amount_rolling_limit": {
++                    "$ref": "#/$defs/RollingRiskLimit"
++                }
++            },
++            "required": [
++                "max_outstanding_quantity",
++                "max_outstanding_amount_units",
++                "order_quantity_rolling_limit",
++                "order_amount_rolling_limit"
++            ],
++            "additionalProperties": false
++        },
++        "RiskConfiguration": {
++            "type": "object",
++            "properties": {
++                "version": {
++                    "const": 1
++                },
++                "amount_scale": {
++                    "const": 10000
++                },
++                "users": {
++                    "type": "object",
++                    "propertyNames": {
++                        "minLength": 1
++                    },
++                    "additionalProperties": {
++                        "type": "object",
++                        "properties": {
++                            "user_limits": {
++                                "$ref": "#/$defs/UserRiskLimits"
++                            },
++                            "instruments": {
++                                "type": "object",
++                                "propertyNames": {
++                                    "minLength": 1
++                                },
++                                "additionalProperties": {
++                                    "$ref": "#/$defs/InstrumentRiskLimits"
++                                }
++                            }
++                        },
++                        "required": [
++                            "user_limits",
++                            "instruments"
++                        ],
++                        "additionalProperties": false
++                    }
++                }
++            },
++            "required": [
++                "version",
++                "amount_scale",
++                "users"
++            ],
+             "additionalProperties": false
+         }
+     }
+diff --git a/src/execution/client_handler.py b/src/execution/client_handler.py
+--- a/src/execution/client_handler.py
++++ b/src/execution/client_handler.py
+@@ -8,9 +8,32 @@
+ from connection.ip_address import IpAddress
+ from authentication.authenticator import Authenticator, Role, Service
+ from execution.component import INSERT, CANCEL
+-from proto import common_pb2, execution_pb2, order_book_pb2
++from execution.risk_manager import (
++    AMOUNT_SCALE, InstrumentLimits, RiskRejected, RollingLimit, UserLimits,
++    amount_to_units, price_to_units,
++)
++from proto import common_pb2, execution_pb2, order_book_pb2, risk_limits_pb2
+ 
+ logger = logging.getLogger(__name__)
++
++_RISK_REQUESTS = {
++    common_pb2.RISK_GET_USER_LIMITS_REQUEST: (
++        risk_limits_pb2.GetUserRiskLimitsRequest, risk_limits_pb2.GetUserRiskLimitsResponse,
++        common_pb2.RISK_GET_USER_LIMITS_RESPONSE,
++    ),
++    common_pb2.RISK_SET_USER_LIMITS_REQUEST: (
++        risk_limits_pb2.SetUserRiskLimitsRequest, risk_limits_pb2.SetUserRiskLimitsResponse,
++        common_pb2.RISK_SET_USER_LIMITS_RESPONSE,
++    ),
++    common_pb2.RISK_GET_INSTRUMENT_LIMITS_REQUEST: (
++        risk_limits_pb2.GetInstrumentRiskLimitsRequest, risk_limits_pb2.GetInstrumentRiskLimitsResponse,
++        common_pb2.RISK_GET_INSTRUMENT_LIMITS_RESPONSE,
++    ),
++    common_pb2.RISK_SET_INSTRUMENT_LIMITS_REQUEST: (
++        risk_limits_pb2.SetInstrumentRiskLimitsRequest, risk_limits_pb2.SetInstrumentRiskLimitsResponse,
++        common_pb2.RISK_SET_INSTRUMENT_LIMITS_RESPONSE,
++    ),
++}
+ 
+ 
+ class ExecutionClientHandler(ConnectionHandler):
+@@ -42,13 +65,15 @@
+         logger.info(f"ExecutionClientHandler created for {ip_address}")
+ 
+     def _perform_cleanup(self) -> None:
+-        """Detach the connection from ongoing work. 
++        """Detach the connection and schedule cancellation of its username's orders.
+         
+         Perform internal cleanup without invoking transport close callback.
+         
+         This is used by on_disconnect() (transport-initiated close) to avoid
+         double-closing. For intentional closes initiated by handlers, use _close_client().
+         """
++        if self.closed:
++            return
+         self.closed = True
+         logger.debug(f"Performing cleanup for {self.ip_address} (username={self.username})")
+         
+@@ -56,12 +81,15 @@
+         detached_ids = self.component.detach_client_from_pending_requests(self)
+         logger.debug(f"Detached {detached_ids} pending requests during cleanup")
+         
+-        # Detach from all trade routes
+-        detached_count = self.component.detach_client_from_routes(self)
+-        logger.debug(f"Detached from {detached_count} trade routes during cleanup")
++        # Remove notification routes; order accounting remains in live/pending state.
++        removed_count = self.component.remove_routes_for_client(self)
++        logger.debug(f"Removed {removed_count} trade routes during cleanup")
+         
+         # Clear the request queue
+         self.request_queue.clear()
++
++        if self.username is not None:
++            self.component.cancel_orders_for_user(self.username)
+ 
+     def _close_client(self) -> None:
+         """Idempotent close path: guard against recursive close calls.
+@@ -117,6 +145,8 @@
+                     self._handle_insert_order(message_bytes)
+                 elif message_type == common_pb2.MessageType.EXEC_CANCEL_ORDER_REQUEST:
+                     self._handle_cancel_order(message_bytes)
++                elif message_type in _RISK_REQUESTS:
++                    self._handle_risk_request(message_type, message_bytes)
+                 else:
+                     # Unknown message type from client - close client
+                     logger.warning(f"Unknown message type from client: {message_type}")
+@@ -163,6 +193,11 @@
+                     error_message="Malformed cancel request",
+                 )
+                 self.send_message(common_pb2.MessageType.EXEC_CANCEL_ORDER_RESPONSE, response)
++            elif message_type in _RISK_REQUESTS:
++                _request_type, response_type, response_message_type = _RISK_REQUESTS[message_type]
++                self.send_message(response_message_type, response_type(
++                    request_id=0, error_message="Malformed risk-limits request",
++                ))
+             else:
+                 logger.warning(f"No rejection response available for message_type={message_type}")
+         except Exception:
+@@ -213,11 +248,11 @@
+                 return
+             
+             # Check for Execution service permission
+-            if Service.EXECUTION not in services:
+-                logger.warning(f"User {login_request.username} missing EXECUTION service")
++            if Service.EXECUTION not in services and Service.RISK_LIMITS not in services:
++                logger.warning(f"User {login_request.username} has neither advertised service")
+                 error_response = common_pb2.LoginResponse(
+                     request_id=login_request.request_id,
+-                    error_message="User does not have EXECUTION service",
++                    error_message="User does not have EXECUTION or RISK_LIMITS service",
+                 )
+                 try:
+                     self.send_message(common_pb2.MessageType.AUTH_LOGIN_RESPONSE, error_response)
+@@ -273,6 +308,14 @@
+                 self.send_message(common_pb2.MessageType.EXEC_INSERT_ORDER_RESPONSE, error_response)
+                 return
+             
++            now_ns = self.component.risk_manager.clock()
++            rate_error = self.component.risk_manager.check_message_attempt(self.username, now_ns)
++            if rate_error:
++                self.send_message(common_pb2.EXEC_INSERT_ORDER_RESPONSE, execution_pb2.InsertOrderResponse(
++                    request_id=insert_request.request_id, error_message=rate_error,
++                ))
++                return
++
+             # Resolve instrument to order_book_id
+             order_book_id = self.component.resolve_instrument_to_order_book_id(
+                 insert_request.instrument_symbol
+@@ -297,16 +340,23 @@
+                 self.send_message(common_pb2.MessageType.EXEC_INSERT_ORDER_RESPONSE, error_response)
+                 return
+             
+-            # Assign internal request ID
++            try:
++                if insert_request.quantity <= 0:
++                    raise ValueError("Quantity must be positive")
++                if insert_request.side not in (common_pb2.BUY, common_pb2.SELL):
++                    raise ValueError("Invalid order side")
++                price_units = price_to_units(insert_request.price)
++            except ValueError as error:
++                self.send_message(common_pb2.EXEC_INSERT_ORDER_RESPONSE, execution_pb2.InsertOrderResponse(
++                    request_id=insert_request.request_id, error_message=str(error),
++                ))
++                return
++
++            # Prepare wire/context objects before committing any reservation.
+             internal_request_id = self.component.get_next_internal_request_id()
+-            
+-            # Register pending request
+-            self.component.register_pending_request(
+-                internal_request_id=internal_request_id,
+-                client_connection=self,
+-                original_request_id=insert_request.request_id,
+-                username=self.username,
+-                context=INSERT(order_book_id=order_book_id, quantity=insert_request.quantity),
++            context = INSERT(
++                order_book_id=order_book_id, quantity=insert_request.quantity,
++                limit_price_units=price_units,
+             )
+             
+             # Build order-book insert request
+@@ -314,12 +364,28 @@
+                 request_id=internal_request_id,
+                 order_book_id=order_book_id,
+                 side=insert_request.side,
+-                price=insert_request.price,
++                price=price_units / AMOUNT_SCALE,
+                 quantity=insert_request.quantity,
+                 username=self.username,
+             )
+             
+-            # Forward to order book
++            try:
++                self.component.risk_manager.check_and_reserve_insert(
++                    self.username, insert_request.instrument_symbol, insert_request.quantity,
++                    price_units, now_ns,
++                )
++            except RiskRejected as error:
++                self.send_message(common_pb2.EXEC_INSERT_ORDER_RESPONSE, execution_pb2.InsertOrderResponse(
++                    request_id=insert_request.request_id, error_message=str(error),
++                ))
++                return
++
++            self.component.register_pending_request(
++                internal_request_id, self, insert_request.request_id, self.username, context,
++            )
++
++            # A failure during sending may be ambiguous: retain the reservation
++            # until an authoritative result rather than creating false capacity.
+             order_book_handler.forward_insert_to_orderbook(orderbook_insert_request, internal_request_id)
+             logger.info(
+                 f"Forwarded insert to order book "
+@@ -364,6 +430,14 @@
+                 self.send_message(common_pb2.MessageType.EXEC_CANCEL_ORDER_RESPONSE, error_response)
+                 return
+ 
++            rate_error = self.component.risk_manager.check_message_attempt(self.username)
++            if rate_error:
++                self.send_message(common_pb2.EXEC_CANCEL_ORDER_RESPONSE, execution_pb2.CancelOrderResponse(
++                    request_id=cancel_request.request_id, order_id=cancel_request.order_id,
++                    error_message=rate_error,
++                ))
++                return
++
+             # Resolve instrument to order_book_id
+             order_book_id = self.component.resolve_instrument_to_order_book_id(
+                 cancel_request.instrument_symbol
+@@ -436,6 +510,86 @@
+             logger.exception("Error handling cancel order request")
+             raise
+ 
++    @staticmethod
++    def _rolling_from_proto(value) -> RollingLimit:
++        return RollingLimit(value.limit, value.window_in_seconds)
++
++    @staticmethod
++    def _user_limits_to_proto(value: UserLimits):
++        return risk_limits_pb2.UserRiskLimits(
++            max_outstanding_quantity=value.max_outstanding_quantity,
++            message_rate_rolling_limit=risk_limits_pb2.RollingWindowLimit(
++                limit=value.message_rate_rolling_limit.limit,
++                window_in_seconds=value.message_rate_rolling_limit.window_in_seconds,
++            ),
++        )
++
++    @staticmethod
++    def _instrument_limits_to_proto(value: InstrumentLimits):
++        return risk_limits_pb2.InstrumentRiskLimits(
++            max_outstanding_quantity=value.max_outstanding_quantity,
++            max_outstanding_amount=value.max_outstanding_amount_units / AMOUNT_SCALE,
++            order_quantity_rolling_limit=risk_limits_pb2.RollingWindowLimit(
++                limit=value.order_quantity_rolling_limit.limit,
++                window_in_seconds=value.order_quantity_rolling_limit.window_in_seconds,
++            ),
++            order_amount_rolling_limit=risk_limits_pb2.RollingWindowLimit(
++                limit=value.order_amount_rolling_limit.limit,
++                window_in_seconds=value.order_amount_rolling_limit.window_in_seconds,
++            ),
++        )
++
++    def _handle_risk_request(self, message_type: int, message: bytes) -> None:
++        request_type, response_type, response_message_type = _RISK_REQUESTS[message_type]
++        request = request_type()
++        request.ParseFromString(message)
++        response = response_type(request_id=request.request_id)
++        manager = self.component.risk_manager
++        try:
++            if self.username is None:
++                raise ValueError("Not authenticated")
++            if Service.RISK_LIMITS not in self.services:
++                raise ValueError("User does not have RISK_LIMITS service")
++            if message_type == common_pb2.RISK_GET_USER_LIMITS_REQUEST:
++                response.user_risk_limits.CopyFrom(self._user_limits_to_proto(manager.get_user_limits(self.username)))
++            elif message_type == common_pb2.RISK_GET_INSTRUMENT_LIMITS_REQUEST:
++                for symbol, limits in manager.get_instrument_limits(self.username).items():
++                    response.risk_limits_by_instrument[symbol].CopyFrom(self._instrument_limits_to_proto(limits))
++            else:
++                store = self.component.risk_limit_store
++                if store is None:
++                    raise ValueError("Risk-limit persistence is unavailable")
++                users = dict(manager.user_limits)
++                instruments = dict(manager.instrument_limits)
++                if message_type == common_pb2.RISK_SET_USER_LIMITS_REQUEST:
++                    if not request.HasField("user_risk_limits"):
++                        raise ValueError("Missing user risk limits")
++                    value = request.user_risk_limits
++                    limits = UserLimits(value.max_outstanding_quantity,
++                                        self._rolling_from_proto(value.message_rate_rolling_limit))
++                    users[self.username] = limits
++                    store.save(users, instruments)
++                    # Publish/reset epochs only after the durable update succeeds.
++                    manager.set_user_limits(self.username, limits)
++                else:
++                    symbol = request.instrument_symbol
++                    if not symbol or self.component.resolve_instrument_to_order_book_id(symbol) is None:
++                        raise ValueError("Unknown or missing instrument symbol")
++                    if not request.HasField("instrument_risk_limits"):
++                        raise ValueError("Missing instrument risk limits")
++                    value = request.instrument_risk_limits
++                    limits = InstrumentLimits(
++                        value.max_outstanding_quantity, amount_to_units(value.max_outstanding_amount),
++                        self._rolling_from_proto(value.order_quantity_rolling_limit),
++                        self._rolling_from_proto(value.order_amount_rolling_limit),
++                    )
++                    instruments[(self.username, symbol)] = limits
++                    store.save(users, instruments)
++                    manager.set_instrument_limits(self.username, symbol, limits)
++        except (ValueError, OSError) as error:
++            response.error_message = str(error)
++        self.send_message(response_message_type, response)
++
+     def on_disconnect(self) -> None:
+         """Handle transport-initiated client disconnection.
+         
+diff --git a/src/execution/component.py b/src/execution/component.py
+--- a/src/execution/component.py
++++ b/src/execution/component.py
+@@ -4,6 +4,8 @@
+ from dataclasses import dataclass, field
+ from typing import Optional, Dict, Set, Tuple
+ from connection.ip_address import IpAddress
++from execution.risk_manager import RiskManager
++from execution.risk_limit_store import RiskLimitStore
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -22,6 +24,8 @@
+     """Pending-request context for a forwarded insert order."""
+     order_book_id: int
+     quantity: int
++    limit_price_units: int
++    cancel_on_ack: bool = False
+ 
+ 
+ @dataclass
+@@ -47,13 +51,18 @@
+     order_book_id: int
+     order_id: int
+     remaining_quantity: int
++    limit_price_units: int
+     applied_trade_ids: Set[int] = field(default_factory=set)
+ 
+ 
+ class ExecutionComponent:
+     """Manages instrument mappings, request correlation, live-order ownership, and the order-book connection."""
+ 
+-    def __init__(self):
++    def __init__(self, risk_manager: Optional[RiskManager] = None,
++                 risk_limit_store: Optional[RiskLimitStore] = None):
++        # Disabled limits still track exposure, so enabling a cap sees old orders.
++        self.risk_manager = risk_manager if risk_manager is not None else RiskManager()
++        self.risk_limit_store = risk_limit_store
+         # Instrument symbol -> order_book_id mapping
+         self.instrument_mapping: Dict[str, int] = {}
+         # Reverse mapping: order_book_id -> instrument symbol
+@@ -115,7 +124,7 @@
+     def register_pending_request(
+         self,
+         internal_request_id: int,
+-        client_connection: "ExecutionClientHandler",  # type: ignore
++        client_connection: Optional["ExecutionClientHandler"],  # type: ignore
+         original_request_id: int,
+         username: str,
+         context: "INSERT | CANCEL",
+@@ -167,6 +176,28 @@
+         
+         return detached_count
+ 
++    def cancel_orders_for_user(self, username: str) -> None:
++        """Cancel this user's resting orders and future remainders of pending inserts."""
++        pending_cancels = set()
++        for pending in self.pending_requests.values():
++            if pending.username != username:
++                continue
++            if isinstance(pending.context, INSERT):
++                pending.context.cancel_on_ack = True
++            elif isinstance(pending.context, CANCEL):
++                pending_cancels.add((pending.context.order_book_id, pending.context.order_id))
++
++        orders = list(self.user_to_orders.get(username, ()))
++        handler = self.order_book_handler
++        if handler is None:
++            if orders:
++                logger.error("Cannot cancel disconnected user's orders: order book unavailable")
++            return
++
++        for order_book_id, order_id in orders:
++            if (order_book_id, order_id) not in pending_cancels:
++                handler.cancel_order_on_disconnect(order_book_id, order_id)
++
+     # ------------------------------------------------------------------
+     # Live-order ownership tracking
+     # ------------------------------------------------------------------
+@@ -177,17 +208,25 @@
+         order_book_id: int,
+         order_id: int,
+         remaining_quantity: int,
++        limit_price_units: int,
+         applied_trade_ids: Optional[Set[int]] = None,
+     ) -> None:
+         """Record a successful insert's resting remainder as a live order."""
+         order_key = (order_book_id, order_id)
++        symbol = self.resolve_order_book_id_to_instrument(order_book_id)
++        if symbol is None or remaining_quantity <= 0 or limit_price_units <= 0:
++            raise ValueError("Live orders require a known instrument, positive quantity and price")
++        if order_key in self.live_orders:
++            raise ValueError("Live order is already recorded")
+         live_order = LiveOrder(
+             username=username,
+             order_book_id=order_book_id,
+             order_id=order_id,
+             remaining_quantity=remaining_quantity,
++            limit_price_units=limit_price_units,
+             applied_trade_ids=set(applied_trade_ids) if applied_trade_ids else set(),
+         )
++        self.risk_manager.add_outstanding(username, symbol, remaining_quantity, limit_price_units)
+         self.live_orders[order_key] = live_order
+         self.user_to_orders.setdefault(username, set()).add(order_key)
+         logger.debug(
+@@ -220,16 +259,24 @@
+             )
+             return live_order.remaining_quantity
+ 
++        if trade_quantity <= 0 or trade_quantity > live_order.remaining_quantity:
++            raise ValueError("Trade quantity does not fit the live remainder")
+         live_order.applied_trade_ids.add(trade_id)
+-        live_order.remaining_quantity -= trade_quantity
+-
+-        if live_order.remaining_quantity <= 0:
++        if trade_quantity == live_order.remaining_quantity:
++            # Removal releases the pre-removal remainder; do not debit it twice.
+             self._remove_live_order(order_key, live_order.username)
+             logger.debug(
+                 f"Order fully filled and removed: order_book_id={order_book_id}, order_id={order_id}"
+             )
+             return 0
+ 
++        symbol = self.resolve_order_book_id_to_instrument(order_book_id)
++        if symbol is None:
++            raise RuntimeError("Live order has no instrument mapping")
++        self.risk_manager.release_outstanding(live_order.username, symbol, trade_quantity,
++                                              live_order.limit_price_units)
++        live_order.remaining_quantity -= trade_quantity
++
+         logger.debug(
+             f"Applied trade to live order: order_book_id={order_book_id}, order_id={order_id}, "
+             f"remaining_quantity={live_order.remaining_quantity}"
+@@ -239,13 +286,14 @@
+     def cancel_live_order(self, order_book_id: int, order_id: int) -> None:
+         """Remove a live order following successful cancellation or a cancellation event.
+ 
+-        Idempotent: a no-op if the order is already gone.
++        Release exposure once and retire the terminal route when no events are awaited.
+         """
+         order_key = (order_book_id, order_id)
+         live_order = self.live_orders.get(order_key)
+-        if live_order is None:
+-            return
+-        self._remove_live_order(order_key, live_order.username)
++        if live_order is not None:
++            self._remove_live_order(order_key, live_order.username)
++        self.mark_route_terminal(order_book_id, order_id)
++        self.retire_terminal_route(order_book_id, order_id)
+         logger.debug(f"Cancelled live order: order_book_id={order_book_id}, order_id={order_id}")
+ 
+     def get_username_for_order(self, order_book_id: int, order_id: int) -> Optional[str]:
+@@ -254,7 +302,16 @@
+         return live_order.username if live_order else None
+ 
+     def _remove_live_order(self, order_key: Tuple[int, int], username: str) -> None:
+-        """Remove a live order from both indexes."""
++        """Release the terminal remainder once, then remove both ownership indexes."""
++        live_order = self.live_orders.get(order_key)
++        if live_order is None:
++            return
++        symbol = self.resolve_order_book_id_to_instrument(live_order.order_book_id)
++        if symbol is None:
++            raise RuntimeError("Live order has no instrument mapping")
++        self.risk_manager.release_outstanding(live_order.username, symbol,
++                                              live_order.remaining_quantity, live_order.limit_price_units)
++        username = live_order.username
+         self.live_orders.pop(order_key, None)
+         user_orders = self.user_to_orders.get(username)
+         if user_orders is not None:
+@@ -338,18 +395,14 @@
+         
+         return False
+ 
+-    def detach_client_from_routes(self, client_connection: "ExecutionClientHandler") -> int:  # type: ignore
+-        """Clear client connection from all routes owned by this client.
+-        
+-        Returns the number of routes detached.
+-        """
+-        detached_count = 0
+-        for route in self.order_routes.values():
+-            if route.client_connection is client_connection:
+-                route.client_connection = None
+-                detached_count += 1
+-        
+-        if detached_count > 0:
+-            logger.info(f"Detached {detached_count} routes from client")
+-        
+-        return detached_count
++    def remove_routes_for_client(self, client_connection: "ExecutionClientHandler") -> int:  # type: ignore
++        """Remove this client's routes and invalidate any captured route references."""
++        order_keys = [key for key, route in self.order_routes.items()
++                      if route.client_connection is client_connection]
++        for order_key in order_keys:
++            # A trade handler may already hold this object for its second recipient.
++            self.order_routes[order_key].client_connection = None
++            del self.order_routes[order_key]
++        if order_keys:
++            logger.info(f"Removed {len(order_keys)} routes for client")
++        return len(order_keys)
+diff --git a/src/execution/main.py b/src/execution/main.py
+--- a/src/execution/main.py
++++ b/src/execution/main.py
+@@ -14,6 +14,8 @@
+ from execution.component import ExecutionComponent
+ from execution.client_handler import ExecutionClientHandler
+ from execution.order_book_handler import ExecutionOrderBookHandler
++from execution.risk_manager import RiskManager
++from execution.risk_limit_store import RiskLimitStore
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -69,7 +71,11 @@
+         logger.info(f"Authenticator initialized from {data_file_path}")
+ 
+         # Initialize execution component
+-        component = ExecutionComponent()
++        risk_limit_store = RiskLimitStore(data_file_path)
++        user_limits, instrument_limits = risk_limit_store.load_all()
++        component = ExecutionComponent(
++            RiskManager(user_limits, instrument_limits), risk_limit_store,
++        )
+ 
+         # Create TCP connection manager
+         tcp_connection_manager = TcpConnectionManager()
+diff --git a/src/execution/order_book_handler.py b/src/execution/order_book_handler.py
+--- a/src/execution/order_book_handler.py
++++ b/src/execution/order_book_handler.py
+@@ -5,6 +5,7 @@
+ from typing import Callable
+ from connection.connection_handler import ConnectionHandler
+ from connection.ip_address import IpAddress
++from execution.component import CANCEL, INSERT
+ from proto import common_pb2, order_book_pb2, execution_pb2
+ 
+ logger = logging.getLogger(__name__)
+@@ -84,10 +85,23 @@
+                 return
+ 
+             context = pending_request.context
++            if not isinstance(context, INSERT):
++                raise ValueError("Insert response does not match pending request kind")
++            symbol = self.component.resolve_order_book_id_to_instrument(context.order_book_id)
++            if symbol is None:
++                raise RuntimeError("Pending insert has no instrument mapping")
++            remaining = context.quantity - orderbook_response.traded_quantity
++            if not orderbook_response.error_message and not 0 <= remaining <= context.quantity:
++                raise ValueError("Insert response contains an invalid traded quantity")
++
++            # Synchronous replacement: release pending Q, then record/add live R.
++            # No admission can interleave this transition in the selector thread.
++            self.component.risk_manager.release_outstanding(
++                pending_request.username, symbol, context.quantity, context.limit_price_units,
++            )
+             
+             # Only process successful responses
+             if not orderbook_response.error_message:
+-                remaining = context.quantity - orderbook_response.traded_quantity
+                 
+                 # Seed live-order ownership if there's a remaining quantity
+                 if remaining > 0:
+@@ -96,20 +110,23 @@
+                         order_book_id=context.order_book_id,
+                         order_id=orderbook_response.order_id,
+                         remaining_quantity=remaining,
++                        limit_price_units=context.limit_price_units,
+                         applied_trade_ids=set(orderbook_response.trade_ids),
+                     )
+                 
+-                # Create trade route for this order
+-                # Set terminal=True if no resting remainder (fully filled immediate)
+-                is_terminal = (remaining <= 0)
+-                self.component.create_route_for_order(
+-                    order_book_id=context.order_book_id,
+-                    order_id=orderbook_response.order_id,
+-                    username=pending_request.username,
+-                    client_connection=pending_request.client_connection,
+-                    awaiting_notification_ids=set(orderbook_response.trade_ids),
+-                    terminal=is_terminal,
+-                )
++                # Only connected recipients need a notification route.
++                if pending_request.client_connection is not None:
++                    self.component.create_route_for_order(
++                        order_book_id=context.order_book_id,
++                        order_id=orderbook_response.order_id,
++                        username=pending_request.username,
++                        client_connection=pending_request.client_connection,
++                        awaiting_notification_ids=set(orderbook_response.trade_ids),
++                        terminal=(remaining <= 0),
++                    )
++
++                if context.cancel_on_ack and remaining > 0:
++                    self.cancel_order_on_disconnect(context.order_book_id, orderbook_response.order_id)
+ 
+             # Build client response
+             client_response = execution_pb2.InsertOrderResponse(
+@@ -201,6 +218,12 @@
+                     )
+                     raise
+             else:
++                if orderbook_response.error_message:
++                    logger.warning(
++                        "Cancellation rejected for username=%s order_book_id=%s order_id=%s: %s",
++                        pending_request.username, order_book_id, order_id,
++                        orderbook_response.error_message,
++                    )
+                 logger.info(
+                     f"Skipping client delivery for cancel response (client detached) "
+                     f"(internal_id={internal_request_id})"
+@@ -225,12 +248,6 @@
+             # correlation.
+             self.component.cancel_live_order(event.order_book_id, event.order_id)
+             
+-            # Mark route terminal
+-            route = self.component.mark_route_terminal(event.order_book_id, event.order_id)
+-            if route is not None:
+-                # Retire if awaiting set is empty
+-                self.component.retire_terminal_route(event.order_book_id, event.order_id)
+-
+         except Exception:
+             logger.exception("Error handling OnOrderCancelled")
+             raise
+@@ -241,40 +258,20 @@
+         Handles trade delivery failures independently so they cannot prevent
+         delivery to the other side. Uses consistent close bookkeeping:
+         - Detaches from pending requests (don't remove, allow late responses)
+-        - Detaches from routes
++        - Removes notification routes
+         - Clears the queue
+         - Requests transport close
+         """
+         logger.error(f"Closing client due to trade delivery failure")
+         
+-        if client_connection.closed:
+-            return
+-        
+-        # Perform the same cleanup that on_disconnect does, but then request transport close
+-        client_connection.closed = True
+-        
+-        # Detach from pending requests (don't remove)
+-        detached_pending = self.component.detach_client_from_pending_requests(client_connection)
+-        logger.debug(f"Detached {detached_pending} pending requests due to trade failure")
+-        
+-        # Detach from routes
+-        detached_routes = self.component.detach_client_from_routes(client_connection)
+-        logger.debug(f"Detached from {detached_routes} routes due to trade failure")
+-        
+-        # Clear the queue
+-        client_connection.request_queue.clear()
+-        
+-        # Request transport close
+-        if not client_connection._close_callback_called:
+-            client_connection._close_callback_called = True
+-            client_connection.close_callback()
++        client_connection._close_client()
+ 
+     def _handle_on_trade(self, message: bytes) -> None:
+         """Handle OnTrade event from order book: deliver private notifications and update ownership.
+ 
+         The order book guarantees exactly one OnTrade event per trade on this
+-        connection, so no notification deduplication is needed here. For each
+-        routed side of the trade:
++        connection, so no notification deduplication is needed here. Notify
++        the maker before the taker. For each routed side of the trade:
+         1. Build and deliver OnTrade to the side's submitting connection, if any.
+         2. Consume the event's trade ID from awaiting_notification_ids (an
+            immediate-fill tracker, not a notification history) regardless of
+@@ -318,11 +315,15 @@
+                     trade_id=event.trade_id,
+                 )
+             
+-            # Deliver notifications to each routed side independently
+-            for route, side, order_id in [
++            # Notify the resting maker before the aggressing taker.
++            notifications = [
+                 (buy_route, common_pb2.Side.BUY, event.buy_order_id),
+                 (sell_route, common_pb2.Side.SELL, event.sell_order_id),
+-            ]:
++            ]
++            if aggressor_side == common_pb2.Side.BUY:
++                notifications.reverse()
++
++            for route, side, order_id in notifications:
+                 if route is None:
+                     continue
+ 
+@@ -410,6 +411,21 @@
+         )
+         self.send_message(common_pb2.MessageType.ORDER_BOOK_INSERT_ORDER_REQUEST, insert_request)
+ 
++    def cancel_order_on_disconnect(self, order_book_id: int, order_id: int) -> None:
++        """Forward an internal cancellation without a client message-rate check."""
++        live_order = self.component.live_orders.get((order_book_id, order_id))
++        if live_order is None:
++            return
++        internal_request_id = self.component.get_next_internal_request_id()
++        request = order_book_pb2.CancelOrderRequest(
++            request_id=internal_request_id, order_book_id=order_book_id, order_id=order_id,
++        )
++        self.component.register_pending_request(
++            internal_request_id, None, 0, live_order.username,
++            CANCEL(order_book_id=order_book_id, order_id=order_id),
++        )
++        self.forward_cancel_to_orderbook(request, internal_request_id)
++
+     def forward_cancel_to_orderbook(
+         self, cancel_request: order_book_pb2.CancelOrderRequest, internal_request_id: int
+     ) -> None:
+diff --git a/src/execution/risk_limit_store.py b/src/execution/risk_limit_store.py
+new file mode 100644
+--- /dev/null
++++ b/src/execution/risk_limit_store.py
+@@ -0,0 +1,88 @@
++"""Atomic persistence of limit configuration in the supplied user data file."""
++
++from dataclasses import asdict
++import json
++import os
++from pathlib import Path
++import tempfile
++
++from execution.risk_manager import AMOUNT_SCALE, InstrumentLimits, RollingLimit, UserLimits
++
++
++class RiskLimitStore:
++    def __init__(self, data_file_path: str | Path) -> None:
++        self.path = Path(data_file_path)
++
++    def _read_document(self) -> dict:
++        with self.path.open(encoding="utf-8") as stream:
++            document = json.load(stream)
++        if not isinstance(document, dict) or not isinstance(document.get("users"), list):
++            raise ValueError("Invalid user data file")
++        return document
++
++    @staticmethod
++    def _rolling(value: object) -> RollingLimit:
++        if not isinstance(value, dict) or set(value) != {"limit", "window_in_seconds"}:
++            raise ValueError("Invalid saved rolling limit")
++        return RollingLimit(**value)
++
++    def load_all(self) -> tuple[dict[str, UserLimits], dict[tuple[str, str], InstrumentLimits]]:
++        document = self._read_document()
++        if "risk_limits" not in document:
++            return {}, {}
++        saved = document["risk_limits"]
++        if (not isinstance(saved, dict) or set(saved) != {"version", "amount_scale", "users"}
++                or type(saved["version"]) is not int or saved["version"] != 1
++                or type(saved["amount_scale"]) is not int or saved["amount_scale"] != AMOUNT_SCALE
++                or not isinstance(saved["users"], dict)):
++            raise ValueError("Invalid or unsupported saved risk configuration")
++        users: dict[str, UserLimits] = {}
++        instruments: dict[tuple[str, str], InstrumentLimits] = {}
++        for username, settings in saved["users"].items():
++            if (not username or not isinstance(settings, dict)
++                    or set(settings) != {"user_limits", "instruments"}
++                    or not isinstance(settings["instruments"], dict)):
++                raise ValueError("Invalid saved user risk settings")
++            user = settings["user_limits"]
++            if not isinstance(user, dict) or set(user) != {"max_outstanding_quantity", "message_rate_rolling_limit"}:
++                raise ValueError("Invalid saved user limits")
++            users[username] = UserLimits(user["max_outstanding_quantity"], self._rolling(user["message_rate_rolling_limit"]))
++            for symbol, limits in settings["instruments"].items():
++                if (not symbol or not isinstance(limits, dict) or set(limits) != {
++                    "max_outstanding_quantity", "max_outstanding_amount_units",
++                    "order_quantity_rolling_limit", "order_amount_rolling_limit",
++                }):
++                    raise ValueError("Invalid saved instrument limits")
++                instruments[(username, symbol)] = InstrumentLimits(
++                    limits["max_outstanding_quantity"], limits["max_outstanding_amount_units"],
++                    self._rolling(limits["order_quantity_rolling_limit"]),
++                    self._rolling(limits["order_amount_rolling_limit"]),
++                )
++        return users, instruments
++
++    def save(
++        self, user_limits: dict[str, UserLimits],
++        instrument_limits: dict[tuple[str, str], InstrumentLimits],
++    ) -> None:
++        document = self._read_document()  # Preserve credentials and unrelated current fields.
++        users = {}
++        for username in set(user_limits) | {owner for owner, _ in instrument_limits}:
++            users[username] = {
++                "user_limits": asdict(user_limits.get(username, UserLimits())),
++                "instruments": {symbol: asdict(limits)
++                                for (owner, symbol), limits in instrument_limits.items() if owner == username},
++            }
++        document["risk_limits"] = {"version": 1, "amount_scale": AMOUNT_SCALE, "users": users}
++        temporary: str | None = None
++        try:
++            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
++                                             prefix=".risk-", suffix=".json", delete=False) as stream:
++                temporary = stream.name
++                json.dump(document, stream, indent=2, allow_nan=False)
++                stream.write("\n")
++                stream.flush()
++                os.fsync(stream.fileno())
++            os.replace(temporary, self.path)
++        finally:
++            if temporary is not None:
++                Path(temporary).unlink(missing_ok=True)
+diff --git a/src/execution/risk_manager.py b/src/execution/risk_manager.py
+new file mode 100644
+--- /dev/null
++++ b/src/execution/risk_manager.py
+@@ -0,0 +1,252 @@
++"""Shared, synchronous risk admission and exact order-exposure accounting."""
++
++from collections import deque
++from dataclasses import dataclass, field
++from decimal import Decimal, ROUND_HALF_EVEN, localcontext
++import math
++import time
++from typing import Callable
++
++
++AMOUNT_SCALE = 10_000
++MAX_PRICE_UNITS = 10**15  # Same representable price bound as the order book.
++INT32_MAX = 2**31 - 1
++INT64_MAX = 2**63 - 1
++
++
++def _nonnegative_int(value: int, name: str, maximum: int | None = None) -> None:
++    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
++        raise ValueError(f"{name} must be a nonnegative integer")
++    if maximum is not None and value > maximum:
++        raise ValueError(f"{name} exceeds its protocol range")
++
++
++def amount_to_units(value: float) -> int:
++    """Round a finite nonnegative wire amount into exact four-decimal units."""
++    if not isinstance(value, (int, float)) or isinstance(value, bool):
++        raise ValueError("Amount must be a finite nonnegative number")
++    if not math.isfinite(value) or value < 0:
++        raise ValueError("Amount must be a finite nonnegative number")
++    decimal = Decimal(str(value))
++    with localcontext() as context:
++        context.prec = max(32, len(decimal.as_tuple().digits) + abs(decimal.adjusted()) + 8)
++        return int((decimal * AMOUNT_SCALE).to_integral_value(rounding=ROUND_HALF_EVEN))
++
++
++def price_to_units(price: float) -> int:
++    if not math.isfinite(price) or price <= 0 or price * AMOUNT_SCALE > MAX_PRICE_UNITS:
++        raise ValueError("Price must be positive, finite and within the representable range")
++    # Match the book's fixed-price conversion; never truncate a binary product.
++    units = round(price * AMOUNT_SCALE)
++    if units <= 0:
++        raise ValueError("Price must be positive at four-decimal precision")
++    return units
++
++
++@dataclass(frozen=True)
++class RollingLimit:
++    limit: int = 0
++    window_in_seconds: int = 0
++
++    def __post_init__(self) -> None:
++        _nonnegative_int(self.limit, "Rolling limit", INT32_MAX)
++        _nonnegative_int(self.window_in_seconds, "Rolling window", INT32_MAX)
++        if self.limit and not self.window_in_seconds:
++            raise ValueError("A positive rolling limit requires a positive window")
++
++
++@dataclass(frozen=True)
++class UserLimits:
++    max_outstanding_quantity: int = 0
++    message_rate_rolling_limit: RollingLimit = field(default_factory=RollingLimit)
++
++    def __post_init__(self) -> None:
++        _nonnegative_int(self.max_outstanding_quantity, "User quantity limit", INT64_MAX)
++        if not isinstance(self.message_rate_rolling_limit, RollingLimit):
++            raise ValueError("Invalid message-rate limit")
++
++
++@dataclass(frozen=True)
++class InstrumentLimits:
++    max_outstanding_quantity: int = 0
++    max_outstanding_amount_units: int = 0
++    order_quantity_rolling_limit: RollingLimit = field(default_factory=RollingLimit)
++    order_amount_rolling_limit: RollingLimit = field(default_factory=RollingLimit)
++
++    def __post_init__(self) -> None:
++        _nonnegative_int(self.max_outstanding_quantity, "Instrument quantity limit", INT64_MAX)
++        _nonnegative_int(self.max_outstanding_amount_units, "Instrument amount limit")
++        # Persisted amounts must still be representable as a finite wire double.
++        try:
++            finite = math.isfinite(self.max_outstanding_amount_units / AMOUNT_SCALE)
++        except OverflowError:
++            finite = False
++        if not finite:
++            raise ValueError("Instrument amount limit exceeds its protocol range")
++        if not isinstance(self.order_quantity_rolling_limit, RollingLimit):
++            raise ValueError("Invalid order-quantity rolling limit")
++        if not isinstance(self.order_amount_rolling_limit, RollingLimit):
++            raise ValueError("Invalid order-amount rolling limit")
++
++
++@dataclass(frozen=True)
++class _WindowEntry:
++    timestamp_ns: int
++    value: int
++
++
++@dataclass
++class WindowMetric:
++    entries: deque[_WindowEntry] = field(default_factory=deque)
++    total: int = 0
++
++    def expire(self, now_ns: int, window_in_seconds: int) -> None:
++        cutoff = now_ns - window_in_seconds * 1_000_000_000
++        while self.entries and self.entries[0].timestamp_ns <= cutoff:
++            self.total -= self.entries.popleft().value
++
++    def append(self, now_ns: int, value: int) -> None:
++        self.entries.append(_WindowEntry(now_ns, value))
++        self.total += value
++
++
++@dataclass
++class Exposure:
++    quantity: int = 0
++    amount_units: int = 0
++
++
++class RiskRejected(ValueError):
++    """An ordinary admission rejection, to be returned with the client request ID."""
++
++
++class RiskManager:
++    """One manager per Execution component; all methods run in its selector thread."""
++
++    def __init__(
++        self,
++        user_limits: dict[str, UserLimits] | None = None,
++        instrument_limits: dict[tuple[str, str], InstrumentLimits] | None = None,
++        clock: Callable[[], int] = time.monotonic_ns,
++    ) -> None:
++        self.user_limits = dict(user_limits or {})
++        self.instrument_limits = dict(instrument_limits or {})
++        self.clock = clock
++        self.message_windows: dict[str, WindowMetric] = {}
++        self.quantity_windows: dict[tuple[str, str], WindowMetric] = {}
++        self.amount_windows: dict[tuple[str, str], WindowMetric] = {}
++        self.user_outstanding: dict[str, int] = {}
++        self.instrument_outstanding: dict[tuple[str, str], Exposure] = {}
++
++    def get_user_limits(self, username: str) -> UserLimits:
++        return self.user_limits.get(username, UserLimits())
++
++    def get_instrument_limits(self, username: str) -> dict[str, InstrumentLimits]:
++        return {symbol: limits for (owner, symbol), limits in self.instrument_limits.items() if owner == username}
++
++    @staticmethod
++    def _new_epoch(previous: RollingLimit, current: RollingLimit) -> bool:
++        return (bool(previous.limit) != bool(current.limit)
++                or previous.window_in_seconds != current.window_in_seconds)
++
++    def set_user_limits(self, username: str, limits: UserLimits) -> None:
++        if not username or not isinstance(limits, UserLimits):
++            raise ValueError("Invalid user limits")
++        if self._new_epoch(self.get_user_limits(username).message_rate_rolling_limit,
++                           limits.message_rate_rolling_limit):
++            self.message_windows.pop(username, None)
++        self.user_limits[username] = limits
++
++    def set_instrument_limits(self, username: str, symbol: str, limits: InstrumentLimits) -> None:
++        if not username or not symbol or not isinstance(limits, InstrumentLimits):
++            raise ValueError("Invalid instrument limits")
++        key = (username, symbol)
++        previous = self.instrument_limits.get(key, InstrumentLimits())
++        if self._new_epoch(previous.order_quantity_rolling_limit, limits.order_quantity_rolling_limit):
++            self.quantity_windows.pop(key, None)
++        if self._new_epoch(previous.order_amount_rolling_limit, limits.order_amount_rolling_limit):
++            self.amount_windows.pop(key, None)
++        self.instrument_limits[key] = limits
++
++    def check_message_attempt(self, username: str, now_ns: int | None = None) -> str | None:
++        limit = self.get_user_limits(username).message_rate_rolling_limit
++        if not limit.limit:
++            return None
++        now = self.clock() if now_ns is None else now_ns
++        metric = self.message_windows.setdefault(username, WindowMetric())
++        metric.expire(now, limit.window_in_seconds)
++        metric.append(now, 1)
++        if metric.total > limit.limit:
++            return "User message-rate rolling limit exceeded"
++        return None
++
++    def exposure_for(self, username: str, symbol: str) -> Exposure:
++        exposure = self.instrument_outstanding.get((username, symbol), Exposure())
++        return Exposure(exposure.quantity, exposure.amount_units)
++
++    def add_outstanding(self, username: str, symbol: str, quantity: int, price_units: int) -> None:
++        _nonnegative_int(quantity, "Quantity")
++        _nonnegative_int(price_units, "Price units")
++        if not username or not symbol:
++            raise ValueError("Exposure requires a username and instrument")
++        exposure = self.instrument_outstanding.setdefault((username, symbol), Exposure())
++        self.user_outstanding[username] = self.user_outstanding.get(username, 0) + quantity
++        exposure.quantity += quantity
++        exposure.amount_units += quantity * price_units
++
++    def release_outstanding(self, username: str, symbol: str, quantity: int, price_units: int) -> None:
++        _nonnegative_int(quantity, "Quantity")
++        _nonnegative_int(price_units, "Price units")
++        if not quantity:
++            return
++        exposure = self.instrument_outstanding.get((username, symbol))
++        user_quantity = self.user_outstanding.get(username, 0)
++        amount = quantity * price_units
++        if exposure is None or exposure.quantity < quantity or exposure.amount_units < amount or user_quantity < quantity:
++            raise RuntimeError("Risk exposure accounting underflow")
++        exposure.quantity -= quantity
++        exposure.amount_units -= amount
++        self.user_outstanding[username] = user_quantity - quantity
++
++    def check_and_reserve_insert(
++        self, username: str, symbol: str, quantity: int, price_units: int,
++        now_ns: int | None = None,
++    ) -> None:
++        _nonnegative_int(quantity, "Order quantity", INT32_MAX)
++        _nonnegative_int(price_units, "Order price", MAX_PRICE_UNITS)
++        if not quantity or not price_units or not username or not symbol:
++            raise ValueError("Insert requires user, symbol, positive quantity and price")
++        now = self.clock() if now_ns is None else now_ns
++        user = self.get_user_limits(username)
++        key = (username, symbol)
++        limits = self.instrument_limits.get(key, InstrumentLimits())
++        current = self.exposure_for(username, symbol)
++        amount = quantity * price_units
++        prospective = [
++            (user.max_outstanding_quantity, self.user_outstanding.get(username, 0) + quantity,
++             "User outstanding quantity limit exceeded"),
++            (limits.max_outstanding_quantity, current.quantity + quantity,
++             "Instrument outstanding quantity limit exceeded"),
++            (limits.max_outstanding_amount_units, current.amount_units + amount,
++             "Instrument outstanding amount limit exceeded"),
++        ]
++        flow: list[tuple[WindowMetric, int]] = []
++        for histories, limit, value, scale, error in [
++            (self.quantity_windows, limits.order_quantity_rolling_limit, quantity, 1,
++             "Instrument order-quantity rolling limit exceeded"),
++            (self.amount_windows, limits.order_amount_rolling_limit, amount, AMOUNT_SCALE,
++             "Instrument order-amount rolling limit exceeded"),
++        ]:
++            if limit.limit:
++                metric = histories.setdefault(key, WindowMetric())
++                metric.expire(now, limit.window_in_seconds)
++                cap = limit.limit * scale
++                prospective.append((cap, metric.total + value, error))
++                flow.append((metric, value))
++        for cap, total, error in prospective:
++            if cap and total > cap:
++                raise RiskRejected(error)
++        # No yield between evaluating any cap and charging all budgets.
++        self.add_outstanding(username, symbol, quantity, price_units)
++        for metric, value in flow:
++            metric.append(now, value)
+diff --git a/tests/execution/risk_process_fixture.py b/tests/execution/risk_process_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/tests/execution/risk_process_fixture.py
+@@ -0,0 +1,21 @@
++"""Start the unchanged real book with a preseeded instrument for TCP tests.
++
++Admin bootstrap is outside risk implementation; this fixture exercises real
++book handlers/matching plus Execution startup without depending on Admin.
++"""
++
++from pathlib import Path
++
++from application.orderbooks.orderbook import OrderBook
++from application.orderbooks.orderbookshard import OrderBookShard
++from proto import common_pb2, order_book_pb2
++
++
++if __name__ == "__main__":
++    app = OrderBookShard(Path("src/application/config_schema.json"), "order_book")
++    app._order_books[3] = OrderBook(3, "AAPL", 0.0001)
++    app._instruments[3] = order_book_pb2.OnInstrument(
++        order_book_id=3, tick_size=0.0001,
++        instrument=common_pb2.Instrument(symbol="AAPL", currency="USD", multiplier=1),
++    )
++    app.run()
+diff --git a/tests/execution/test_component.py b/tests/execution/test_component.py
+--- a/tests/execution/test_component.py
++++ b/tests/execution/test_component.py
+@@ -9,6 +9,13 @@
+ 
+     def setUp(self) -> None:
+         self.component = ExecutionComponent()
++
++    def _record_live(self, **kwargs) -> None:
++        # Seed a real instrument and price for exact exposure accounting.
++        book_id = kwargs["order_book_id"]
++        if self.component.resolve_order_book_id_to_instrument(book_id) is None:
++            self.component.add_instrument(f"BOOK_{book_id}", book_id)
++        self.component.record_insert_as_live(limit_price_units=1_000_000, **kwargs)
+ 
+     def test_add_instrument(self) -> None:
+         """Test adding an instrument to the mapping."""
+@@ -44,7 +51,7 @@
+             client_connection=client,
+             original_request_id=100,
+             username="trader",
+-            context=INSERT(order_book_id=10, quantity=50),
++            context=INSERT(order_book_id=10, quantity=50, limit_price_units=1_000_000),
+         )
+ 
+         pending = self.component.pop_pending_request(1)
+@@ -88,7 +95,7 @@
+             client_connection=client,
+             original_request_id=100,
+             username="trader",
+-            context=INSERT(order_book_id=10, quantity=50),
++            context=INSERT(order_book_id=10, quantity=50, limit_price_units=1_000_000),
+         )
+ 
+         # First retrieval succeeds
+@@ -109,13 +116,13 @@
+ 
+         # Register requests for both clients
+         self.component.register_pending_request(
+-            1, client1, 10, "trader1", INSERT(order_book_id=1, quantity=5)
+-        )
+-        self.component.register_pending_request(
+-            2, client1, 20, "trader1", INSERT(order_book_id=1, quantity=5)
+-        )
+-        self.component.register_pending_request(
+-            3, client2, 30, "trader2", INSERT(order_book_id=1, quantity=5)
++            1, client1, 10, "trader1", INSERT(order_book_id=1, quantity=5, limit_price_units=1_000_000)
++        )
++        self.component.register_pending_request(
++            2, client1, 20, "trader1", INSERT(order_book_id=1, quantity=5, limit_price_units=1_000_000)
++        )
++        self.component.register_pending_request(
++            3, client2, 30, "trader2", INSERT(order_book_id=1, quantity=5, limit_price_units=1_000_000)
+         )
+ 
+         # Remove client1's requests
+@@ -142,7 +149,7 @@
+ 
+     def test_record_insert_as_live(self) -> None:
+         """Test recording a resting insert as a live order."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+         self.assertEqual(self.component.get_username_for_order(10, 1), "trader")
+@@ -150,10 +157,10 @@
+ 
+     def test_record_insert_as_live_multiple_users_isolated(self) -> None:
+         """Test that live orders for different users don't leak into each other's index."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader1", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader2", order_book_id=10, order_id=2, remaining_quantity=20
+         )
+ 
+@@ -177,7 +184,7 @@
+ 
+     def test_update_live_order_on_trade_partial_fill(self) -> None:
+         """Test that a partial fill reduces remaining quantity and retains ownership."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+         remaining = self.component.update_live_order_on_trade(
+@@ -188,7 +195,7 @@
+ 
+     def test_update_live_order_on_trade_full_fill_removes_order(self) -> None:
+         """Test that a full fill removes the live order from both indexes."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+         remaining = self.component.update_live_order_on_trade(
+@@ -200,7 +207,7 @@
+ 
+     def test_update_live_order_on_trade_deduplicates_trade_id(self) -> None:
+         """Test that the same trade_id is not applied twice."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+         first = self.component.update_live_order_on_trade(
+@@ -214,7 +221,7 @@
+ 
+     def test_update_live_order_on_trade_seeded_ids_not_reapplied(self) -> None:
+         """Test that trade IDs seeded at insert time are not double-applied."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader",
+             order_book_id=10,
+             order_id=1,
+@@ -237,7 +244,7 @@
+ 
+     def test_cancel_live_order_removes_from_both_indexes(self) -> None:
+         """Test that cancelling a live order removes it from both indexes."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+         self.component.cancel_live_order(10, 1)
+@@ -246,7 +253,7 @@
+ 
+     def test_cancel_live_order_idempotent(self) -> None:
+         """Test that cancelling an already-removed order is a no-op, not an error."""
+-        self.component.record_insert_as_live(
++        self._record_live(
+             username="trader", order_book_id=10, order_id=1, remaining_quantity=40
+         )
+         self.component.cancel_live_order(10, 1)
+@@ -411,8 +418,8 @@
+         route = self.component.get_route(10, 1)
+         self.assertIsNotNone(route)
+ 
+-    def test_detach_client_from_routes(self) -> None:
+-        """Test detaching a client from all its routes."""
++    def test_remove_routes_for_client(self) -> None:
++        """Remove owned routes while invalidating captured references and preserving others."""
+         class MockClient:
+             pass
+         
+@@ -433,15 +440,16 @@
+             client_connection=client2, awaiting_notification_ids={102}, terminal=False,
+         )
+         
+-        # Detach client1
+-        detached = self.component.detach_client_from_routes(client1)
+-        self.assertEqual(detached, 2)
+-        
+-        # Verify client1's routes are detached
++        # Capture the references a trade handler could already be holding.
+         route1 = self.component.get_route(10, 1)
+         route2 = self.component.get_route(10, 2)
++        removed = self.component.remove_routes_for_client(client1)
++        self.assertEqual(removed, 2)
++        self.assertIsNone(self.component.get_route(10, 1))
++        self.assertIsNone(self.component.get_route(10, 2))
+         self.assertIsNone(route1.client_connection)
+         self.assertIsNone(route2.client_connection)
++        self.assertEqual(self.component.remove_routes_for_client(client1), 0)
+         
+         # Verify client2's route is not affected
+         route3 = self.component.get_route(10, 3)
+diff --git a/tests/execution/test_integration.py b/tests/execution/test_integration.py
+--- a/tests/execution/test_integration.py
++++ b/tests/execution/test_integration.py
+@@ -1329,11 +1329,8 @@
+             order_ids_seen.add(on_trade.order_id)
+         self.assertEqual(order_ids_seen, {1000, 2000})
+ 
+-    def test_detached_client_skips_delivery_counterparty_notified_route_retires(self) -> None:
+-        """A client disconnected before its trade event receives no write;
+-        the connected counterparty is still notified; a terminal route
+-        retires once its immediate event is consumed even for the
+-        detached side."""
++    def test_disconnected_client_route_removed_counterparty_still_notified(self) -> None:
++        """Removing a disconnected recipient's route preserves counterparty delivery."""
+         buyer_sock, buyer_handler = self._make_client("buyer")
+         seller_sock, seller_handler = self._make_client("seller")
+ 
+@@ -1345,7 +1342,7 @@
+ 
+         # Disconnect the buyer before its trade event arrives.
+         buyer_handler._perform_cleanup()
+-        self.assertIsNone(self.component.get_route(7, 2000).client_connection)
++        self.assertIsNone(self.component.get_route(7, 2000))
+ 
+         self._send_on_trade(
+             order_book_id=7,
+@@ -1364,8 +1361,7 @@
+         seller_trades = [m for m in _read_all_messages(seller_sock) if m[0] == common_pb2.MessageType.EXEC_ON_TRADE]
+         self.assertEqual(len(seller_trades), 1)
+ 
+-        # Terminal buyer route retires: its only immediate event (70) was consumed
+-        # even though delivery was skipped for the detached client.
++        # Processing the late trade must not recreate the disconnected buyer's route.
+         self.assertIsNone(self.component.get_route(7, 2000))
+ 
+     def test_recipient_send_failure_consumes_awaiting_id_and_does_not_block_other_side(self) -> None:
+diff --git a/tests/execution/test_risk_integration.py b/tests/execution/test_risk_integration.py
+new file mode 100644
+--- /dev/null
++++ b/tests/execution/test_risk_integration.py
+@@ -0,0 +1,737 @@
++"""Risk protocol and order lifecycle through real handlers and socket pairs."""
++
++import json
++import socket
++from unittest.mock import patch
++
++import pytest
++
++from authentication.authenticator import Authenticator
++from connection.ip_address import IpAddress
++from connection.message_codec import read_message
++from execution.client_handler import ExecutionClientHandler
++from execution.component import ExecutionComponent
++from execution.order_book_handler import ExecutionOrderBookHandler
++from execution.risk_limit_store import RiskLimitStore
++from execution.risk_manager import RiskManager, RollingLimit, UserLimits
++from proto import common_pb2 as common, execution_pb2 as execution, order_book_pb2 as book, risk_limits_pb2 as risk
++
++
++RISK_CASES = [
++    (common.RISK_GET_USER_LIMITS_REQUEST, risk.GetUserRiskLimitsRequest, risk.GetUserRiskLimitsResponse),
++    (common.RISK_SET_USER_LIMITS_REQUEST, risk.SetUserRiskLimitsRequest, risk.SetUserRiskLimitsResponse),
++    (common.RISK_GET_INSTRUMENT_LIMITS_REQUEST, risk.GetInstrumentRiskLimitsRequest, risk.GetInstrumentRiskLimitsResponse),
++    (common.RISK_SET_INSTRUMENT_LIMITS_REQUEST, risk.SetInstrumentRiskLimitsRequest, risk.SetInstrumentRiskLimitsResponse),
++]
++
++
++class Harness:
++    def __init__(self, directory):
++        self.path = directory / "users.json"
++        self.path.write_text(json.dumps({"users": [
++            {"username": name, "password": "secret", "full_name": name, "services": services}
++            for name, services in [("alice", ["execution", "risk_limits"]),
++                                   ("bob", ["execution", "risk_limits"]),
++                                   ("exec_only", ["execution"]), ("risk_only", ["risk_limits"])]
++        ]}))
++        self.manager = RiskManager(clock=lambda: 0)
++        self.component = ExecutionComponent(self.manager, RiskLimitStore(self.path))
++        self.component.add_instrument("AAPL", 3)
++        self.component.add_instrument("MSFT", 4)
++        self.sockets = []
++        server, self.backend = self.pair()
++        self.handler = ExecutionOrderBookHandler(server, IpAddress("localhost", 9000), lambda: None, self.component)
++        self.component.register_order_book_handler(self.handler)
++        self.auth = Authenticator(self.path)
++        self.origins = {}
++        self.cancel_origins = {}
++        self.counter = 10
++
++    def pair(self):
++        pair = socket.socketpair()
++        for sock in pair:
++            sock.settimeout(0.2)
++            self.sockets.append(sock)
++        return pair
++
++    def client(self, username="alice", login=True):
++        server, peer = self.pair()
++        handler = ExecutionClientHandler(server, IpAddress("localhost", 1000), lambda: None, self.auth, self.component)
++        client = (handler, peer)
++        if login:
++            response = self.call(client, common.AUTH_LOGIN_REQUEST,
++                                 common.LoginRequest(request_id=1, username=username, password="secret"), common.LoginResponse)
++            assert not response.error_message
++        return client
++
++    @staticmethod
++    def read(client, response_type):
++        _message_type, payload = read_message(client[1])
++        response = response_type()
++        response.ParseFromString(payload)
++        return response
++
++    def call(self, client, message_type, request, response_type):
++        client[0].handle_message(message_type, request.SerializeToString())
++        response = self.read(client, response_type)
++        assert response.request_id == request.request_id
++        return response
++
++    def set_user(self, client, quantity=0, rate=0, window=0):
++        return self.call(client, common.RISK_SET_USER_LIMITS_REQUEST,
++                         risk.SetUserRiskLimitsRequest(request_id=2, user_risk_limits=risk.UserRiskLimits(
++                             max_outstanding_quantity=quantity,
++                             message_rate_rolling_limit=risk.RollingWindowLimit(limit=rate, window_in_seconds=window))),
++                         risk.SetUserRiskLimitsResponse)
++
++    def set_instrument(self, client, symbol="AAPL", **kwargs):
++        return self.call(client, common.RISK_SET_INSTRUMENT_LIMITS_REQUEST,
++                         risk.SetInstrumentRiskLimitsRequest(request_id=3, instrument_symbol=symbol,
++                                                            instrument_risk_limits=risk.InstrumentRiskLimits(**kwargs)),
++                         risk.SetInstrumentRiskLimitsResponse)
++
++    def insert(self, client, quantity=10, price=0.1, symbol="AAPL", reject=False, side=common.BUY):
++        self.counter += 1
++        request = execution.InsertOrderRequest(request_id=self.counter, instrument_symbol=symbol,
++                                               side=side, price=price, quantity=quantity)
++        client[0].handle_message(common.EXEC_INSERT_ORDER_REQUEST, request.SerializeToString())
++        if reject:
++            response = self.read(client, execution.InsertOrderResponse)
++            assert response.request_id == request.request_id
++            assert response.error_message
++            return response
++        _kind, payload = read_message(self.backend)
++        forwarded = book.InsertOrderRequest.FromString(payload)
++        self.origins[forwarded.request_id] = client
++        return forwarded.request_id
++
++    def ack(self, internal_id, order_id=500, traded=0, trade_ids=(), error=""):
++        response = book.InsertOrderResponse(request_id=internal_id, order_id=order_id,
++                                           traded_quantity=traded, trade_ids=trade_ids, error_message=error)
++        self.handler.handle_message(common.ORDER_BOOK_INSERT_ORDER_RESPONSE, response.SerializeToString())
++        client = self.origins[internal_id]
++        return None if client[0].closed else self.read(client, execution.InsertOrderResponse)
++
++    def cancel(self, client, order_id=500, reject=False):
++        self.counter += 1
++        request = execution.CancelOrderRequest(request_id=self.counter, instrument_symbol="AAPL", order_id=order_id)
++        client[0].handle_message(common.EXEC_CANCEL_ORDER_REQUEST, request.SerializeToString())
++        if reject:
++            response = self.read(client, execution.CancelOrderResponse)
++            assert response.request_id == request.request_id and response.order_id == order_id
++            assert response.error_message
++            return response
++        _kind, payload = read_message(self.backend)
++        forwarded = book.CancelOrderRequest.FromString(payload)
++        self.cancel_origins[forwarded.request_id] = client
++        return forwarded.request_id
++
++    def cancel_ack(self, internal_id, error=""):
++        response = book.CancelOrderResponse(request_id=internal_id, error_message=error)
++        self.handler.handle_message(common.ORDER_BOOK_CANCEL_ORDER_RESPONSE, response.SerializeToString())
++        client = self.cancel_origins.get(internal_id)
++        return None if client is None or client[0].closed else self.read(client, execution.CancelOrderResponse)
++
++    def read_cancel(self):
++        kind, payload = read_message(self.backend)
++        assert kind == common.ORDER_BOOK_CANCEL_ORDER_REQUEST
++        return book.CancelOrderRequest.FromString(payload)
++
++    def cancelled(self, order_id=500, order_book_id=3):
++        self.handler.handle_message(common.ORDER_BOOK_ON_ORDER_CANCELLED,
++                                    book.OnOrderCancelled(order_book_id=order_book_id, order_id=order_id).SerializeToString())
++
++    def trade(self, buy=500, sell=900, quantity=4, trade_id=42, aggressor_side=common.BUY):
++        self.handler.handle_message(common.ORDER_BOOK_ON_TRADE, book.OnTrade(
++            trade_id=trade_id, order_book_id=3, buy_order_id=buy, sell_order_id=sell,
++            quantity=quantity, price=0.1, aggressor_side=aggressor_side,
++        ).SerializeToString())
++
++    def close(self):
++        for sock in self.sockets:
++            sock.close()
++
++
++@pytest.fixture
++def h(tmp_path):
++    harness = Harness(tmp_path)
++    yield harness
++    harness.close()
++
++
++@pytest.mark.parametrize("message_type,request_type,response_type", RISK_CASES)
++@pytest.mark.parametrize("authenticated", [False, True])
++def test_all_risk_operations_require_risk_permission(h, message_type, request_type, response_type, authenticated):
++    client = h.client("exec_only", login=authenticated)
++    response = h.call(client, message_type, request_type(request_id=70), response_type)
++    assert response.error_message
++    assert not client[0].closed
++
++
++def test_risk_only_login_and_configuration_does_not_authorize_trading(h):
++    client = h.client("risk_only")
++    assert not h.set_user(client, 100).error_message
++    h.insert(client, reject=True)
++    h.cancel(client, reject=True)
++    assert "risk_only" not in h.manager.message_windows
++
++
++def test_defaults_round_trips_multiple_symbols_and_shared_connections_without_broadcast(h):
++    first = h.client()
++    second = h.client()
++    defaults = h.call(first, common.RISK_GET_USER_LIMITS_REQUEST,
++                      risk.GetUserRiskLimitsRequest(request_id=11), risk.GetUserRiskLimitsResponse)
++    assert defaults.user_risk_limits.max_outstanding_quantity == 0
++    defaults = h.call(first, common.RISK_GET_INSTRUMENT_LIMITS_REQUEST,
++                      risk.GetInstrumentRiskLimitsRequest(request_id=12), risk.GetInstrumentRiskLimitsResponse)
++    assert not defaults.risk_limits_by_instrument
++    assert not h.set_user(first, 100, 20, 5).error_message
++    assert not h.set_instrument(first, max_outstanding_amount=0.1 + 0.2).error_message
++    assert not h.set_instrument(first, "MSFT", max_outstanding_quantity=50).error_message
++    with pytest.raises(socket.timeout):
++        second[1].recv(1)
++    response = h.call(second, common.RISK_GET_INSTRUMENT_LIMITS_REQUEST,
++                      risk.GetInstrumentRiskLimitsRequest(request_id=13), risk.GetInstrumentRiskLimitsResponse)
++    assert set(response.risk_limits_by_instrument) == {"AAPL", "MSFT"}
++    assert response.risk_limits_by_instrument["AAPL"].max_outstanding_amount == 0.3
++    assert h.component.risk_limit_store.load_all()[0]["alice"].max_outstanding_quantity == 100
++
++
++@pytest.mark.parametrize("instrument", [False, True])
++def test_missing_nested_settings_rejected_but_present_all_zero_settings_disable(h, instrument):
++    client = h.client()
++    if instrument:
++        kind, response_type = common.RISK_SET_INSTRUMENT_LIMITS_REQUEST, risk.SetInstrumentRiskLimitsResponse
++        request = risk.SetInstrumentRiskLimitsRequest(request_id=77, instrument_symbol="AAPL")
++        assert h.call(client, kind, request, response_type).error_message
++        request.instrument_risk_limits.CopyFrom(risk.InstrumentRiskLimits())
++    else:
++        kind, response_type = common.RISK_SET_USER_LIMITS_REQUEST, risk.SetUserRiskLimitsResponse
++        request = risk.SetUserRiskLimitsRequest(request_id=77)
++        assert h.call(client, kind, request, response_type).error_message
++        request.user_risk_limits.CopyFrom(risk.UserRiskLimits())
++    assert not h.call(client, kind, request, response_type).error_message
++
++
++def test_invalid_symbol_and_negative_limits_leave_settings_unchanged(h):
++    client = h.client()
++    assert not h.set_user(client, 100).error_message
++    assert h.set_user(client, -1).error_message
++    assert h.set_instrument(client, "", max_outstanding_quantity=1).error_message
++    assert h.set_instrument(client, max_outstanding_amount=float("nan")).error_message
++    assert h.manager.get_user_limits("alice").max_outstanding_quantity == 100
++    assert h.manager.get_instrument_limits("alice") == {}
++
++
++def test_two_connections_cannot_bypass_pending_reservation(h):
++    first, second = h.client(), h.client()
++    assert not h.set_user(first, 100).error_message
++    pending = h.insert(first, 60)
++    h.insert(second, 60, reject=True)
++    assert set(h.component.pending_requests) == {pending}
++    assert h.manager.user_outstanding["alice"] == 60
++    h.ack(pending, traded=40, trade_ids=[42])
++    assert h.manager.user_outstanding["alice"] == 20
++    h.trade(quantity=40)
++    h.read(first, execution.OnTrade)
++    assert h.manager.user_outstanding["alice"] == 20
++    h.insert(second, 80)
++    assert h.manager.user_outstanding["alice"] == 100
++
++
++def test_backend_rejection_releases_reservation_but_not_flow(h):
++    client = h.client()
++    assert not h.set_instrument(client, order_quantity_rolling_limit=risk.RollingWindowLimit(limit=10, window_in_seconds=5)).error_message
++    pending = h.insert(client, 6)
++    assert h.ack(pending, error="book rejection").error_message
++    assert h.manager.user_outstanding["alice"] == 0
++    h.insert(client, 6, reject=True)
++    assert not h.component.pending_requests
++
++
++def test_cancellation_remains_charged_until_success(h):
++    client = h.client()
++    h.set_user(client, 100)
++    h.ack(h.insert(client, 80))
++    cancel_id = h.cancel(client)
++    h.insert(client, 30, reject=True)
++    assert h.cancel_ack(cancel_id, "cannot cancel").error_message
++    assert h.manager.user_outstanding["alice"] == 80
++    assert not h.cancel_ack(h.cancel(client)).error_message
++    assert h.manager.user_outstanding["alice"] == 0
++    h.cancelled()
++    assert h.manager.user_outstanding["alice"] == 0
++    h.insert(client, 100)
++
++
++@pytest.mark.parametrize("event_first", [False, True])
++def test_cancel_response_and_event_release_fractional_remainder_once(h, event_first):
++    client = h.client()
++    h.ack(h.insert(client, 3, 0.1 + 0.2))
++    h.trade(quantity=1)
++    h.read(client, execution.OnTrade)
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == 6000
++    cancel_id = h.cancel(client)
++    if event_first:
++        h.cancelled()
++    h.cancel_ack(cancel_id)
++    h.cancelled()
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == 0
++    assert not h.component.pending_requests
++
++
++def test_message_attempts_include_local_and_rate_rejected_cancellations_but_not_gets(h):
++    client = h.client()
++    h.set_user(client, rate=1, window=10)
++    h.insert(client, symbol="UNKNOWN", reject=True)
++    response = h.cancel(client, order_id=999, reject=True)
++    assert "message-rate" in response.error_message
++    h.call(client, common.RISK_GET_USER_LIMITS_REQUEST,
++           risk.GetUserRiskLimitsRequest(request_id=99), risk.GetUserRiskLimitsResponse)
++    assert h.manager.message_windows["alice"].total == 2
++    assert not h.component.pending_requests
++
++
++@pytest.mark.parametrize("before_ack", [False, True])
++def test_disconnect_keeps_exposure_until_cancellation_and_preserves_history(h, before_ack):
++    client = h.client()
++    h.set_user(client, 100, 20, 10)
++    pending = h.insert(client, 60)
++    if not before_ack:
++        h.ack(pending, traded=40, trade_ids=[42])
++    client[0].on_disconnect()
++    assert client[0].closed and not client[0].request_queue
++    if before_ack:
++        assert h.component.pending_requests[pending].client_connection is None
++        h.ack(pending, traded=40, trade_ids=[42])
++    assert h.manager.user_outstanding["alice"] == 20
++    assert h.component.get_route(3, 500) is None
++    reconnect = h.client()
++    h.insert(reconnect, 81, reject=True)
++    assert h.manager.message_windows["alice"].total == 2
++    automatic = h.read_cancel()
++    assert automatic.order_id == 500
++    h.trade(quantity=40)
++    assert h.component.live_orders[(3, 500)].remaining_quantity == 20
++    assert h.manager.user_outstanding["alice"] == 20
++    h.cancel_ack(automatic.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++    assert h.manager.message_windows["alice"].total == 2
++    h.insert(reconnect, 100)
++
++
++def test_persistence_failure_does_not_publish_limits_or_reset_history(h):
++    client = h.client()
++    h.set_user(client, 100, 2, 10)
++    h.insert(client, symbol="UNKNOWN", reject=True)
++    window = h.manager.message_windows["alice"]
++    previous = h.path.read_bytes()
++    with patch("execution.risk_limit_store.os.replace", side_effect=OSError("disk unavailable")):
++        response = h.set_user(client)
++    assert response.error_message == "disk unavailable"
++    assert response.request_id == 2
++    assert h.manager.message_windows["alice"] is window
++    assert h.manager.get_user_limits("alice").max_outstanding_quantity == 100
++    assert h.path.read_bytes() == previous
++
++
++def test_risk_rejection_counts_message_without_pending_request_or_instrument_flow(h):
++    client = h.client()
++    h.set_user(client, rate=10, window=10)
++    h.set_instrument(client,
++                     order_quantity_rolling_limit=risk.RollingWindowLimit(limit=10, window_in_seconds=5),
++                     order_amount_rolling_limit=risk.RollingWindowLimit(limit=1, window_in_seconds=5))
++    h.insert(client, 6, 0.2, reject=True)
++    assert h.manager.user_outstanding.get("alice", 0) == 0
++    assert h.manager.exposure_for("alice", "AAPL").quantity == 0
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == 0
++    assert h.manager.quantity_windows[("alice", "AAPL")].total == 0
++    assert h.manager.amount_windows[("alice", "AAPL")].total == 0
++    assert not h.component.pending_requests
++    assert h.manager.message_windows["alice"].total == 1
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++    pending = h.insert(client, 5, 0.2)
++    assert set(h.component.pending_requests) == {pending}
++    assert h.manager.user_outstanding["alice"] == 5
++    assert h.manager.quantity_windows[("alice", "AAPL")].total == 5
++    assert h.manager.amount_windows[("alice", "AAPL")].total == 10_000
++
++
++@pytest.mark.parametrize("same_user", [False, True])
++def test_trade_releases_each_users_own_order_and_preserves_private_notifications(h, same_user):
++    seller = h.client()
++    buyer = seller if same_user else h.client("bob")
++    h.ack(h.insert(seller, 10, 0.2, side=common.SELL), order_id=100)
++    h.ack(h.insert(buyer, 4, 0.3), order_id=500, traded=4, trade_ids=[42])
++    h.trade(buy=500, sell=100, quantity=4)
++    h.read(buyer, execution.OnTrade)
++    h.read(seller, execution.OnTrade)
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == 12000
++    if not same_user:
++        assert h.manager.exposure_for("bob", "AAPL").amount_units == 0
++
++
++@pytest.mark.parametrize("aggressor_side", [common.BUY, common.SELL])
++@pytest.mark.parametrize("same_connection", [False, True])
++def test_trade_notifies_maker_before_taker(h, monkeypatch, aggressor_side, same_connection):
++    maker = h.client()
++    taker = maker if same_connection else h.client("bob")
++    maker_side = common.SELL if aggressor_side == common.BUY else common.BUY
++    h.ack(h.insert(maker, 6, 0.2, side=maker_side), order_id=100)
++    h.ack(h.insert(taker, 6, 0.2, side=aggressor_side), order_id=500,
++          traded=6, trade_ids=[42])
++
++    notifications = []
++    for handler in {maker[0], taker[0]}:
++        original_send = handler.send_message
++
++        def record_send(message_type, message, original_send=original_send):
++            assert message_type == common.EXEC_ON_TRADE
++            notifications.append((message.order_id, message.side, message.is_aggressive))
++            original_send(message_type, message)
++
++        monkeypatch.setattr(handler, "send_message", record_send)
++
++    h.trade(buy=500 if aggressor_side == common.BUY else 100,
++            sell=100 if aggressor_side == common.BUY else 500,
++            quantity=6, aggressor_side=aggressor_side)
++
++    assert notifications == [(100, maker_side, False), (500, aggressor_side, True)]
++    assert h.read(maker, execution.OnTrade).order_id == 100
++    assert h.read(taker, execution.OnTrade).order_id == 500
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert h.manager.user_outstanding["alice"] == 0
++    if not same_connection:
++        assert h.manager.user_outstanding["bob"] == 0
++
++
++@pytest.mark.parametrize("aggressor_side", [common.BUY, common.SELL])
++def test_maker_notification_failure_still_notifies_taker(h, aggressor_side):
++    maker, taker = h.client(), h.client("bob")
++    maker_side = common.SELL if aggressor_side == common.BUY else common.BUY
++    h.ack(h.insert(maker, 6, 0.2, side=maker_side), order_id=100)
++    h.ack(h.insert(taker, 6, 0.2, side=aggressor_side), order_id=500,
++          traded=6, trade_ids=[42])
++
++    with patch.object(maker[0], "send_message", side_effect=ConnectionError("maker send failed")):
++        h.trade(buy=500 if aggressor_side == common.BUY else 100,
++                sell=100 if aggressor_side == common.BUY else 500,
++                quantity=6, aggressor_side=aggressor_side)
++
++    notification = h.read(taker, execution.OnTrade)
++    assert notification.order_id == 500
++    assert notification.is_aggressive
++    assert maker[0].closed
++    assert not taker[0].closed
++    assert not h.component.order_routes
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.user_outstanding["bob"] == 0
++
++
++def test_wire_amount_flow_uses_whole_currency_limit_and_cancellation_does_not_refund_it(h):
++    client = h.client()
++    now = [0]
++    h.manager.clock = lambda: now[0]
++    assert not h.set_instrument(client, order_amount_rolling_limit=risk.RollingWindowLimit(
++        limit=1, window_in_seconds=5)).error_message
++    h.ack(h.insert(client, 10, 0.1))  # Exactly one currency unit.
++    h.cancel_ack(h.cancel(client))
++    assert h.manager.user_outstanding["alice"] == 0
++    h.insert(client, 1, 0.1, reject=True)
++    now[0] = 5_000_000_000
++    h.insert(client, 10, 0.1)
++
++
++def test_aggregate_counters_equal_live_orders_plus_pending_inserts(h):
++    first, second = h.client(), h.client("bob")
++    a = h.insert(first, 10, 0.1)
++    b = h.insert(second, 20, 0.2, symbol="MSFT")
++    def audit():
++        quantities, amounts = {}, {}
++        for live in h.component.live_orders.values():
++            key = (live.username, h.component.resolve_order_book_id_to_instrument(live.order_book_id))
++            quantities[key] = quantities.get(key, 0) + live.remaining_quantity
++            amounts[key] = amounts.get(key, 0) + live.remaining_quantity * live.limit_price_units
++        for pending in h.component.pending_requests.values():
++            if hasattr(pending.context, "quantity"):
++                context = pending.context
++                key = (pending.username, h.component.resolve_order_book_id_to_instrument(context.order_book_id))
++                quantities[key] = quantities.get(key, 0) + context.quantity
++                amounts[key] = amounts.get(key, 0) + context.quantity * context.limit_price_units
++        for key, exposure in h.manager.instrument_outstanding.items():
++            assert exposure.quantity == quantities.get(key, 0)
++            assert exposure.amount_units == amounts.get(key, 0)
++        for username, quantity in h.manager.user_outstanding.items():
++            assert quantity == sum(q for (owner, _symbol), q in quantities.items() if owner == username)
++    audit()
++    h.ack(b, order_id=900, error="rejected")
++    audit()
++    h.ack(a, traded=4, trade_ids=[42])
++    audit()
++    h.trade(quantity=4)
++    h.read(first, execution.OnTrade)
++    audit()
++    h.trade(quantity=2, trade_id=43)
++    h.read(first, execution.OnTrade)
++    audit()
++    pending_cancel = h.cancel(first)
++    audit()
++    h.cancelled()
++    audit()
++    h.cancel_ack(pending_cancel)
++    audit()
++
++
++@pytest.mark.parametrize("message_type,request_type,response_type", RISK_CASES)
++def test_malformed_risk_payload_rejected_without_closing_or_charging(h, message_type, request_type, response_type):
++    client = h.client()
++    h.set_user(client, rate=1, window=10)
++    client[0].handle_message(message_type, b"\xff" * 20)
++    response = h.read(client, response_type)
++    assert response.request_id == 0 and response.error_message
++    assert not client[0].closed
++    assert "alice" not in h.manager.message_windows
++
++
++@pytest.mark.parametrize("close_method", ["on_disconnect", "_close_client", "unknown_message"])
++def test_disconnect_cancels_username_orders_across_connections_and_instruments(h, close_method):
++    first, second, unrelated = h.client(), h.client(), h.client("bob")
++    h.set_user(first, 100, rate=2, window=10)
++    h.set_instrument(first,
++                     order_quantity_rolling_limit=risk.RollingWindowLimit(limit=10, window_in_seconds=10),
++                     order_amount_rolling_limit=risk.RollingWindowLimit(limit=10, window_in_seconds=10))
++    h.ack(h.insert(first, 5), order_id=100)
++    h.ack(h.insert(second, 7, symbol="MSFT"), order_id=101)
++    h.ack(h.insert(unrelated, 3), order_id=200)
++    first[0].request_queue.append((common.EXEC_INSERT_ORDER_REQUEST,
++                                  execution.InsertOrderRequest(request_id=99, instrument_symbol="AAPL",
++                                                               price=0.1, quantity=1).SerializeToString()))
++
++    with patch.object(first[0], "close_callback", side_effect=first[0].on_disconnect) as close_callback:
++        if close_method == "unknown_message":
++            first[0].request_queue.appendleft((9999, b""))
++            first[0]._process_queued_requests()
++        else:
++            getattr(first[0], close_method)()
++        first[0].on_disconnect()
++        first[0]._close_client()
++        assert close_callback.call_count == (0 if close_method == "on_disconnect" else 1)
++
++    cancellations = [h.read_cancel(), h.read_cancel()]
++    assert {(request.order_book_id, request.order_id) for request in cancellations} == {(3, 100), (4, 101)}
++    assert first[0].closed and not first[0].request_queue
++    assert not second[0].closed
++    assert h.component.get_route(3, 100) is None
++    assert h.component.order_routes[(4, 101)].client_connection is second[0]
++    assert h.manager.user_outstanding["alice"] == 12
++    assert h.manager.message_windows["alice"].total == 2
++    for request in cancellations:
++        assert h.component.pending_requests[request.request_id].client_connection is None
++        h.cancel_ack(request.request_id)
++    assert set(h.component.live_orders) == {(3, 200)}
++    assert set(h.component.order_routes) == {(3, 200)}
++    assert "alice" not in h.component.user_to_orders
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.user_outstanding["bob"] == 3
++    assert h.manager.quantity_windows[("alice", "AAPL")].total == 5
++    assert h.manager.amount_windows[("alice", "AAPL")].total == 5000
++    assert not h.component.pending_requests
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++
++
++@pytest.mark.parametrize("traded,error", [(0, ""), (4, ""), (10, ""), (0, "book rejection")])
++def test_disconnect_cancels_late_insert_remainder_without_affecting_new_session_orders(h, traded, error):
++    old = h.client()
++    pending = h.insert(old, 10)
++    old[0].on_disconnect()
++    assert h.component.pending_requests[pending].context.cancel_on_ack
++    assert h.component.pending_requests[pending].client_connection is None
++    reconnect = h.client()
++    new_pending = h.insert(reconnect, 2)
++    assert not h.component.pending_requests[new_pending].context.cancel_on_ack
++
++    h.ack(pending, order_id=500, traded=traded, trade_ids=[42] if traded else [], error=error)
++    assert h.component.get_route(3, 500) is None
++    remainder = 0 if error else 10 - traded
++    if remainder:
++        automatic = h.read_cancel()
++        assert automatic.order_id == 500
++        assert h.manager.user_outstanding["alice"] == remainder + 2
++        h.cancel_ack(automatic.request_id)
++    if traded:
++        h.trade(quantity=traded)
++    h.ack(new_pending, order_id=501)
++    assert set(h.component.live_orders) == {(3, 501)}
++    assert set(h.component.order_routes) == {(3, 501)}
++    assert h.manager.user_outstanding["alice"] == 2
++    assert not h.component.pending_requests
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++    with pytest.raises(socket.timeout):
++        read_message(reconnect[1])
++
++
++def test_disconnect_reuses_existing_client_cancellation(h):
++    client = h.client()
++    h.ack(h.insert(client, 10))
++    pending = h.cancel(client)
++    client[0].on_disconnect()
++    assert set(h.component.pending_requests) == {pending}
++    assert h.manager.user_outstanding["alice"] == 10
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
++    h.cancel_ack(pending)
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++
++
++@pytest.mark.parametrize("event_first", [False, True])
++@pytest.mark.parametrize("fill", [0, 4])
++def test_disconnect_cancel_releases_only_remaining_exposure_in_either_event_order(h, event_first, fill):
++    client = h.client()
++    h.ack(h.insert(client, 10, 0.1 + 0.2))
++    client[0].on_disconnect()
++    cancellation = h.read_cancel()
++    if fill:
++        h.trade(quantity=fill)
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == (10 - fill) * 3000
++    if event_first:
++        h.cancelled()
++        assert cancellation.request_id in h.component.pending_requests
++    h.cancel_ack(cancellation.request_id)
++    h.cancelled()
++    h.cancel_ack(cancellation.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.exposure_for("alice", "AAPL").amount_units == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++
++
++def test_full_fill_before_disconnect_cancel_rejection_does_not_release_twice(h):
++    client = h.client()
++    h.ack(h.insert(client, 10))
++    client[0].on_disconnect()
++    cancellation = h.read_cancel()
++    h.trade(quantity=10)
++    assert cancellation.request_id in h.component.pending_requests
++    assert h.manager.user_outstanding["alice"] == 0
++    h.cancel_ack(cancellation.request_id, error="order already filled")
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++
++
++def test_disconnect_cancel_rejection_retains_order_and_risk(h, caplog):
++    client = h.client()
++    h.set_user(client, 10)
++    h.ack(h.insert(client, 10))
++    client[0].on_disconnect()
++    cancellation = h.read_cancel()
++    h.cancel_ack(cancellation.request_id, error="cancellation failed")
++    assert h.component.live_orders[(3, 500)].remaining_quantity == 10
++    assert h.component.get_route(3, 500) is None
++    assert h.manager.user_outstanding["alice"] == 10
++    assert "cancellation failed" in caplog.text
++    assert not h.component.pending_requests
++    reconnect = h.client()
++    h.insert(reconnect, 1, reject=True)
++
++
++def test_trade_delivery_failure_cancels_users_other_resting_orders(h):
++    maker, taker = h.client(), h.client("bob")
++    h.ack(h.insert(maker, 6, side=common.SELL), order_id=100)
++    h.ack(h.insert(maker, 3, symbol="MSFT"), order_id=101)
++    h.ack(h.insert(taker, 3), order_id=500, traded=3, trade_ids=[42])
++    with patch.object(maker[0], "send_message", side_effect=ConnectionError("maker disconnected")):
++        h.trade(buy=500, sell=100, quantity=3)
++    assert h.read(taker, execution.OnTrade).order_id == 500
++    assert maker[0].closed and not taker[0].closed
++    cancellations = [h.read_cancel(), h.read_cancel()]
++    assert {(request.order_book_id, request.order_id) for request in cancellations} == {(3, 100), (4, 101)}
++    assert h.manager.user_outstanding["alice"] == 6
++    for request in cancellations:
++        h.cancel_ack(request.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++
++
++def test_disconnect_marks_other_connections_pending_inserts_for_same_username(h):
++    closing, active, unrelated = h.client(), h.client(), h.client("bob")
++    own_pending = h.insert(active, 6)
++    other_pending = h.insert(unrelated, 7)
++    closing[0].on_disconnect()
++    assert h.component.pending_requests[own_pending].context.cancel_on_ack
++    assert not h.component.pending_requests[other_pending].context.cancel_on_ack
++    assert h.component.pending_requests[own_pending].client_connection is active[0]
++    assert not h.ack(own_pending, order_id=500).error_message
++    automatic = h.read_cancel()
++    assert automatic.order_id == 500
++    h.cancel_ack(automatic.request_id)
++    h.ack(other_pending, order_id=600)
++    assert set(h.component.live_orders) == {(3, 600)}
++    assert h.manager.user_outstanding["alice"] == 0
++    assert h.manager.user_outstanding["bob"] == 7
++
++
++@pytest.mark.parametrize("aggressor_side", [common.BUY, common.SELL])
++def test_shared_connection_trade_failure_invalidates_both_captured_routes(h, aggressor_side):
++    client = h.client()
++    maker_side = common.SELL if aggressor_side == common.BUY else common.BUY
++    h.ack(h.insert(client, 6, 0.2, side=maker_side), order_id=100)
++    h.ack(h.insert(client, 10, 0.2, side=aggressor_side), order_id=500,
++          traded=4, trade_ids=[42])
++    maker_route = h.component.get_route(3, 100)
++    taker_route = h.component.get_route(3, 500)
++
++    with patch.object(client[0], "send_message", side_effect=ConnectionError("connection failed")) as send:
++        h.trade(buy=500 if aggressor_side == common.BUY else 100,
++                sell=100 if aggressor_side == common.BUY else 500,
++                quantity=4, aggressor_side=aggressor_side)
++        assert send.call_count == 1
++
++    assert maker_route.client_connection is None
++    assert taker_route.client_connection is None
++    assert not h.component.order_routes
++    assert h.component.live_orders[(3, 100)].remaining_quantity == 2
++    assert h.component.live_orders[(3, 500)].remaining_quantity == 6
++    assert h.manager.user_outstanding["alice"] == 8
++    cancellations = [h.read_cancel(), h.read_cancel()]
++    assert {request.order_id for request in cancellations} == {100, 500}
++    for cancellation in cancellations:
++        h.cancel_ack(cancellation.request_id)
++    assert h.manager.user_outstanding["alice"] == 0
++    assert not h.component.live_orders
++    assert not h.component.pending_requests
++
++
++def test_removed_full_fill_route_does_not_block_multiple_counterparty_notifications(h):
++    first, second, taker = h.client(), h.client("bob"), h.client("exec_only")
++    h.ack(h.insert(first, 3, side=common.SELL), order_id=100)
++    h.ack(h.insert(second, 2, side=common.SELL), order_id=200)
++    h.ack(h.insert(taker, 5), order_id=500, traded=5, trade_ids=[42, 43])
++    route = h.component.get_route(3, 500)
++    assert route.awaiting_notification_ids == {42, 43}
++    taker[0].on_disconnect()
++    assert h.component.get_route(3, 500) is None
++    assert route.client_connection is None
++
++    with patch.object(taker[0], "send_message", side_effect=AssertionError("closed recipient")) as send:
++        h.trade(buy=500, sell=100, quantity=3, trade_id=42)
++        h.trade(buy=500, sell=200, quantity=2, trade_id=43)
++        send.assert_not_called()
++    assert h.read(first, execution.OnTrade).quantity == 3
++    assert h.read(second, execution.OnTrade).quantity == 2
++    assert not h.component.live_orders
++    assert not h.component.order_routes
++    assert not h.component.pending_requests
++    assert all(quantity == 0 for quantity in h.manager.user_outstanding.values())
+diff --git a/tests/execution/test_risk_limit_store.py b/tests/execution/test_risk_limit_store.py
+new file mode 100644
+--- /dev/null
++++ b/tests/execution/test_risk_limit_store.py
+@@ -0,0 +1,81 @@
++"""Configuration durability and exact serialization, independent of wire bindings."""
++
++import json
++from unittest.mock import patch
++import pytest
++
++from execution.risk_limit_store import RiskLimitStore
++from execution.risk_manager import InstrumentLimits, RollingLimit, UserLimits
++
++
++@pytest.fixture
++def document(tmp_path):
++    path = tmp_path / "users.json"
++    path.write_text(json.dumps({"users": [{"username": "alice", "password": "secret",
++                                          "full_name": "Alice", "services": ["execution", "risk_limits"]}],
++                                "unrelated": {"keep": [1, 2, 3]}}))
++    return path
++
++
++def test_missing_limits_are_disabled(document):
++    assert RiskLimitStore(document).load_all() == ({}, {})
++
++
++def test_round_trip_exact_limits_multiple_users_and_symbols(document):
++    original = json.loads(document.read_text())
++    users = {"alice": UserLimits(100, RollingLimit(5, 10)), "bob": UserLimits()}
++    instruments = {("alice", "AAPL"): InstrumentLimits(50, 3000, RollingLimit(20, 5), RollingLimit(2, 60)),
++                   ("alice", "MSFT"): InstrumentLimits(10), ("bob", "AAPL"): InstrumentLimits(99)}
++    store = RiskLimitStore(document)
++    store.save(users, instruments)
++    assert store.load_all() == (users, instruments)
++    after = json.loads(document.read_text())
++    assert after["users"] == original["users"]
++    assert after["unrelated"] == original["unrelated"]
++    assert after["risk_limits"]["users"]["alice"]["instruments"]["AAPL"]["max_outstanding_amount_units"] == 3000
++
++
++def test_replace_failure_preserves_old_file_and_removes_temporary(document):
++    store = RiskLimitStore(document)
++    store.save({"alice": UserLimits(100)}, {})
++    original = document.read_bytes()
++    with patch("execution.risk_limit_store.os.replace", side_effect=OSError("write failed")):
++        with pytest.raises(OSError):
++            store.save({"alice": UserLimits(1)}, {})
++    assert document.read_bytes() == original
++    assert list(document.parent.glob(".risk-*.json")) == []
++
++
++@pytest.mark.parametrize("risk", [None, [], {}, {"version": 2, "amount_scale": 10000, "users": {}},
++                                  {"version": 1, "amount_scale": 100, "users": {}}])
++def test_malformed_or_unsupported_saved_config_is_not_silently_disabled(document, risk):
++    data = json.loads(document.read_text())
++    data["risk_limits"] = risk
++    document.write_text(json.dumps(data))
++    with pytest.raises(ValueError):
++        RiskLimitStore(document).load_all()
++
++
++def test_invalid_saved_limit_is_rejected(document):
++    store = RiskLimitStore(document)
++    store.save({"alice": UserLimits(100)}, {})
++    data = json.loads(document.read_text())
++    data["risk_limits"]["users"]["alice"]["user_limits"]["max_outstanding_quantity"] = -1
++    document.write_text(json.dumps(data))
++    with pytest.raises(ValueError):
++        store.load_all()
++
++
++def test_independent_files_have_no_inherited_state(document, tmp_path):
++    RiskLimitStore(document).save({"alice": UserLimits(100)}, {})
++    fresh = tmp_path / "fresh.json"
++    fresh.write_text('{"users": []}')
++    assert RiskLimitStore(fresh).load_all() == ({}, {})
++
++
++def test_saved_state_matches_extended_data_schema(document):
++    from pathlib import Path
++    import jsonschema
++    RiskLimitStore(document).save({"alice": UserLimits()}, {("alice", "AAPL"): InstrumentLimits()})
++    schema = json.loads(Path("src/application/data_file_schema.json").read_text())
++    jsonschema.Draft202012Validator(schema).validate(json.loads(document.read_text()))
+diff --git a/tests/execution/test_risk_manager.py b/tests/execution/test_risk_manager.py
+new file mode 100644
+--- /dev/null
++++ b/tests/execution/test_risk_manager.py
+@@ -0,0 +1,208 @@
++"""Deterministic risk policy tests: exact budgets, windows and reservations."""
++
++import math
++import pytest
++
++from execution.component import ExecutionComponent
++from execution.risk_manager import (
++    AMOUNT_SCALE, InstrumentLimits, RiskManager, RiskRejected, RollingLimit, UserLimits,
++    amount_to_units, price_to_units,
++)
++
++
++class Clock:
++    def __init__(self):
++        self.now = 0
++
++    def __call__(self):
++        return self.now
++
++    def at(self, seconds):
++        self.now = int(seconds * 1_000_000_000)
++
++
++@pytest.mark.parametrize("value,units", [(0.1, 1000), (0.2, 2000), (0.1 + 0.2, 3000),
++                                         (0.29, 2900), (0.07, 700), (1.2345, 12345)])
++def test_wire_prices_and_caps_have_exact_units(value, units):
++    assert price_to_units(value) == units
++    assert amount_to_units(value) == units
++
++
++@pytest.mark.parametrize("value", [-1, math.nan, math.inf, -math.inf])
++def test_invalid_amounts_rejected(value):
++    with pytest.raises(ValueError):
++        amount_to_units(value)
++
++
++@pytest.mark.parametrize("factory", [lambda: RollingLimit(-1, 1), lambda: RollingLimit(1, 0),
++                                    lambda: RollingLimit(1, -1), lambda: UserLimits(-1),
++                                    lambda: InstrumentLimits(max_outstanding_amount_units=-1)])
++def test_invalid_limits_rejected(factory):
++    with pytest.raises(ValueError):
++        factory()
++
++
++def test_user_budget_includes_pending_inserts_across_instruments():
++    risk = RiskManager()
++    risk.set_user_limits("alice", UserLimits(100))
++    risk.check_and_reserve_insert("alice", "AAPL", 60, 1000)
++    with pytest.raises(RiskRejected, match="User outstanding"):
++        risk.check_and_reserve_insert("alice", "MSFT", 60, 1000)
++    assert risk.user_outstanding["alice"] == 60
++    risk.check_and_reserve_insert("bob", "AAPL", 60, 1000)
++    assert risk.user_outstanding["bob"] == 60
++
++
++@pytest.mark.parametrize("user_cap,instrument_cap,expected", [(10, 100, "User"), (100, 10, "Instrument")])
++def test_both_outstanding_scopes_checked(user_cap, instrument_cap, expected):
++    risk = RiskManager()
++    risk.set_user_limits("alice", UserLimits(user_cap))
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(max_outstanding_quantity=instrument_cap))
++    risk.check_and_reserve_insert("alice", "AAPL", 10, 1000)
++    with pytest.raises(RiskRejected, match=expected):
++        risk.check_and_reserve_insert("alice", "AAPL", 1, 1000)
++
++
++def test_instrument_amount_uses_quantity_and_accepts_exact_fractional_boundary():
++    risk = RiskManager()
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(max_outstanding_amount_units=3000))
++    risk.check_and_reserve_insert("alice", "AAPL", 3, price_to_units(0.1))
++    with pytest.raises(RiskRejected, match="amount"):
++        risk.check_and_reserve_insert("alice", "AAPL", 1, price_to_units(0.1))
++    risk.check_and_reserve_insert("alice", "MSFT", 100, 1000)
++    assert risk.exposure_for("alice", "AAPL").amount_units == 3000
++
++
++def test_disabled_caps_still_track_exposure_when_later_enabled():
++    risk = RiskManager()
++    risk.check_and_reserve_insert("alice", "AAPL", 80, 1000)
++    risk.set_user_limits("alice", UserLimits(100))
++    with pytest.raises(RiskRejected):
++        risk.check_and_reserve_insert("alice", "AAPL", 30, 1000)
++    assert risk.user_outstanding["alice"] == 80
++
++
++def test_message_rate_staggered_partial_expiry_and_exact_boundary():
++    clock = Clock()
++    risk = RiskManager(clock=clock)
++    risk.set_user_limits("alice", UserLimits(message_rate_rolling_limit=RollingLimit(3, 10)))
++    for second in (0, 3, 6):
++        clock.at(second)
++        assert risk.check_message_attempt("alice") is None
++    clock.at(10)
++    assert risk.check_message_attempt("alice") is None
++    assert [e.timestamp_ns for e in risk.message_windows["alice"].entries] == [3_000_000_000, 6_000_000_000, 10_000_000_000]
++    clock.at(13)
++    assert risk.check_message_attempt("alice") is None
++
++
++def test_rate_rejected_attempt_counts_until_expiry():
++    clock = Clock()
++    risk = RiskManager(clock=clock)
++    risk.set_user_limits("alice", UserLimits(message_rate_rolling_limit=RollingLimit(1, 10)))
++    assert risk.check_message_attempt("alice") is None
++    assert risk.check_message_attempt("alice") is not None
++    assert risk.message_windows["alice"].total == 2
++    assert risk.check_message_attempt("bob") is None
++    clock.at(10)
++    assert risk.check_message_attempt("alice") is None
++
++
++@pytest.mark.parametrize("amount", [False, True])
++def test_instrument_flow_partial_expiry_and_equality(amount):
++    clock = Clock()
++    risk = RiskManager(clock=clock)
++    limit = RollingLimit(10, 10)
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(
++        order_quantity_rolling_limit=RollingLimit() if amount else limit,
++        order_amount_rolling_limit=limit if amount else RollingLimit(),
++    ))
++    risk.check_and_reserve_insert("alice", "AAPL", 4, AMOUNT_SCALE)
++    clock.at(3)
++    risk.check_and_reserve_insert("alice", "AAPL", 5, AMOUNT_SCALE)
++    clock.at(10)
++    risk.check_and_reserve_insert("alice", "AAPL", 5, AMOUNT_SCALE)
++    windows = risk.amount_windows if amount else risk.quantity_windows
++    assert windows[("alice", "AAPL")].total == 10 * (AMOUNT_SCALE if amount else 1)
++    with pytest.raises(RiskRejected):
++        risk.check_and_reserve_insert("alice", "AAPL", 1, AMOUNT_SCALE)
++    clock.at(20)
++    risk.check_and_reserve_insert("alice", "AAPL", 10, AMOUNT_SCALE)
++
++
++def test_independent_windows_and_failed_admission_do_not_charge_other_metrics():
++    clock = Clock()
++    risk = RiskManager(clock=clock)
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(
++        order_quantity_rolling_limit=RollingLimit(10, 5),
++        order_amount_rolling_limit=RollingLimit(15, 60),
++    ))
++    risk.check_and_reserve_insert("alice", "AAPL", 10, AMOUNT_SCALE)
++    clock.at(6)
++    with pytest.raises(RiskRejected, match="order-amount"):
++        risk.check_and_reserve_insert("alice", "AAPL", 10, AMOUNT_SCALE)
++    assert risk.quantity_windows[("alice", "AAPL")].total == 0
++    assert risk.amount_windows[("alice", "AAPL")].total == 10 * AMOUNT_SCALE
++    assert risk.user_outstanding["alice"] == 10
++
++
++def test_book_rejection_releases_exposure_without_refunding_flow():
++    risk = RiskManager()
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(order_quantity_rolling_limit=RollingLimit(10, 60)))
++    risk.check_and_reserve_insert("alice", "AAPL", 6, 1000)
++    risk.release_outstanding("alice", "AAPL", 6, 1000)
++    with pytest.raises(RiskRejected, match="rolling"):
++        risk.check_and_reserve_insert("alice", "AAPL", 6, 1000)
++    assert risk.user_outstanding["alice"] == 0
++
++
++def test_window_changes_reset_only_changed_metric_and_positive_limit_changes_retain_history():
++    risk = RiskManager()
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(
++        order_quantity_rolling_limit=RollingLimit(10, 5), order_amount_rolling_limit=RollingLimit(10, 60)))
++    risk.check_and_reserve_insert("alice", "AAPL", 4, AMOUNT_SCALE)
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(
++        order_quantity_rolling_limit=RollingLimit(8, 5), order_amount_rolling_limit=RollingLimit(8, 60)))
++    assert risk.quantity_windows[("alice", "AAPL")].total == 4
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits(
++        order_quantity_rolling_limit=RollingLimit(8, 7), order_amount_rolling_limit=RollingLimit(8, 60)))
++    assert ("alice", "AAPL") not in risk.quantity_windows
++    assert risk.amount_windows[("alice", "AAPL")].total == 4 * AMOUNT_SCALE
++    risk.set_instrument_limits("alice", "AAPL", InstrumentLimits())
++    assert not risk.amount_windows
++    assert risk.user_outstanding["alice"] == 4
++
++
++def test_user_window_reset_and_positive_limit_change():
++    risk = RiskManager()
++    risk.set_user_limits("alice", UserLimits(message_rate_rolling_limit=RollingLimit(2, 10)))
++    risk.check_message_attempt("alice")
++    risk.set_user_limits("alice", UserLimits(message_rate_rolling_limit=RollingLimit(1, 10)))
++    assert risk.message_windows["alice"].total == 1
++    assert risk.check_message_attempt("alice") is not None
++    risk.set_user_limits("alice", UserLimits(message_rate_rolling_limit=RollingLimit(1, 20)))
++    assert risk.check_message_attempt("alice") is None
++
++
++def test_many_fractional_partial_fill_cancel_cycles_leave_exact_zero():
++    component = ExecutionComponent()
++    component.add_instrument("AAPL", 1)
++    for order_id in range(1, 301):
++        component.record_insert_as_live("alice", 1, order_id, 3, price_to_units(0.1 + 0.2))
++        component.update_live_order_on_trade(1, order_id, 1, order_id)
++        assert component.risk_manager.exposure_for("alice", "AAPL").amount_units == 6000
++        component.cancel_live_order(1, order_id)
++        component.cancel_live_order(1, order_id)
++        assert component.risk_manager.exposure_for("alice", "AAPL").amount_units == 0
++        assert component.risk_manager.user_outstanding["alice"] == 0
++
++
++def test_seeded_immediate_fill_does_not_release_again_and_full_fill_captures_price():
++    component = ExecutionComponent()
++    component.add_instrument("AAPL", 1)
++    component.record_insert_as_live("alice", 1, 99, 6, 3000, applied_trade_ids={42})
++    component.update_live_order_on_trade(1, 99, 4, 42)
++    assert component.risk_manager.exposure_for("alice", "AAPL").amount_units == 18000
++    component.update_live_order_on_trade(1, 99, 6, 43)
++    assert not component.live_orders
++    assert component.risk_manager.exposure_for("alice", "AAPL").amount_units == 0
+diff --git a/tests/execution/test_risk_tcp.py b/tests/execution/test_risk_tcp.py
+new file mode 100644
+--- /dev/null
++++ b/tests/execution/test_risk_tcp.py
+@@ -0,0 +1,244 @@
++"""Real TCP/selector checks against Execution and the real matching engine."""
++
++import json
++import os
++from pathlib import Path
++import socket
++import subprocess
++import sys
++import time
++
++import pytest
++
++from connection.message_codec import encode_message
++from proto import common_pb2 as common, execution_pb2 as execution, risk_limits_pb2 as risk
++
++
++class Client:
++    def __init__(self, sock):
++        self.sock = sock
++        sock.settimeout(3)
++
++    def send(self, kind, message):
++        payload = message if isinstance(message, bytes) else message.SerializeToString()
++        self.sock.sendall(encode_message(kind, payload))
++
++    def _exact(self, count):
++        data = b""
++        while len(data) < count:
++            chunk = self.sock.recv(count - len(data))
++            if not chunk:
++                raise EOFError("Server closed the connection")
++            data += chunk
++        return data
++
++    def read(self, kind, cls):
++        length = int.from_bytes(self._exact(4), "big")
++        payload = self._exact(length)
++        actual = int.from_bytes(payload[:4], "big")
++        assert actual == kind
++        return cls.FromString(payload[4:])
++
++    def login(self, username="alice", password="secret", request_id=1):
++        self.send(common.AUTH_LOGIN_REQUEST, common.LoginRequest(
++            request_id=request_id, username=username, password=password))
++        return self.read(common.AUTH_LOGIN_RESPONSE, common.LoginResponse)
++
++
++def _free_port():
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++@pytest.fixture
++def exchange(tmp_path):
++    root = Path(__file__).resolve().parents[2]
++    book_port, execution_port = _free_port(), _free_port()
++    while execution_port == book_port:
++        execution_port = _free_port()
++    users = tmp_path / "users.json"
++    users.write_text(json.dumps({"users": [
++        {"username": name, "password": "secret", "full_name": name,
++         "services": ["execution", "risk_limits"]} for name in ("alice", "bob")
++    ]}))
++    logs = tmp_path / "logs"
++    logs.mkdir()
++    common_config = {"logLevel": "ERROR", "logDirectory": str(logs), "dataFilePath": str(users)}
++    book_config = tmp_path / "book.json"
++    book_config.write_text(json.dumps({**common_config, "listenOn": {"host": "127.0.0.1", "port": book_port}}))
++    execution_config = tmp_path / "execution.json"
++    execution_config.write_text(json.dumps({**common_config,
++        "listenOn": {"host": "127.0.0.1", "port": execution_port},
++        "connectTo": {"order_book": {"host": "127.0.0.1", "port": book_port}},
++    }))
++    processes, output_files, clients = [], [], []
++    environment = dict(os.environ)
++    environment["PYTHONPATH"] = str(root) + os.pathsep + str(root / "src") + os.pathsep + environment.get("PYTHONPATH", "")
++
++    def start(module, config, name):
++        output = (tmp_path / f"{name}.stdout.log").open("wb")
++        output_files.append(output)
++        process = subprocess.Popen([sys.executable, "-m", module, "-c", str(config)],
++                                   cwd=root, env=environment, stdout=output, stderr=subprocess.STDOUT,
++                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
++        processes.append(process)
++        return process
++
++    def connect(port, process):
++        deadline = time.monotonic() + 5
++        while time.monotonic() < deadline:
++            if process.poll() is not None:
++                details = "\n".join(p.read_text(errors="replace") for p in tmp_path.glob("*.stdout.log"))
++                pytest.fail("Service exited during startup:\n" + details)
++            try:
++                client = Client(socket.create_connection(("127.0.0.1", port), timeout=0.2))
++                clients.append(client)
++                return client
++            except OSError:
++                time.sleep(0.01)
++        pytest.fail("Service did not listen within five seconds")
++
++    try:
++        book_process = start("tests.execution.risk_process_fixture", book_config, "book")
++        # Keep the readiness connection alive; the real book broadcasts its snapshot on connect.
++        connect(book_port, book_process)
++        execution_process = start("execution.main", execution_config, "execution")
++        first = connect(execution_port, execution_process)
++        assert not first.login().error_message
++
++        def new_client(username="alice"):
++            client = connect(execution_port, execution_process)
++            assert not client.login(username).error_message
++            return client
++
++        yield first, new_client, users, execution_process
++    finally:
++        for process in reversed(processes):
++            if process.poll() is None:
++                process.terminate()
++            try:
++                process.wait(timeout=5)
++            except subprocess.TimeoutExpired:
++                process.kill()
++                process.wait(timeout=5)
++        for client in clients:
++            client.sock.close()
++        for output in output_files:
++            output.close()
++
++
++def _set_instrument(client, cap):
++    client.send(common.RISK_SET_INSTRUMENT_LIMITS_REQUEST, risk.SetInstrumentRiskLimitsRequest(
++        request_id=2, instrument_symbol="AAPL", instrument_risk_limits=risk.InstrumentRiskLimits(
++            max_outstanding_amount=cap)))
++    response = client.read(common.RISK_SET_INSTRUMENT_LIMITS_RESPONSE, risk.SetInstrumentRiskLimitsResponse)
++    assert response.request_id == 2 and not response.error_message
++
++
++def _insert(client, request_id, quantity, side=common.BUY):
++    client.send(common.EXEC_INSERT_ORDER_REQUEST, execution.InsertOrderRequest(
++        request_id=request_id, instrument_symbol="AAPL", side=side, price=0.1, quantity=quantity))
++    response = client.read(common.EXEC_INSERT_ORDER_RESPONSE, execution.InsertOrderResponse)
++    assert response.request_id == request_id
++    return response
++
++
++def _cancel(client, request_id, order_id):
++    client.send(common.EXEC_CANCEL_ORDER_REQUEST, execution.CancelOrderRequest(
++        request_id=request_id, instrument_symbol="AAPL", order_id=order_id))
++    response = client.read(common.EXEC_CANCEL_ORDER_RESPONSE, execution.CancelOrderResponse)
++    assert response.request_id == request_id and response.order_id == order_id
++    assert not response.error_message
++
++
++def test_real_matching_fractional_release_and_repeated_cancel_cycles(exchange):
++    alice, new_client, _users, _process = exchange
++    bob = new_client("bob")
++    _set_instrument(alice, 0.1 + 0.2)
++    resting = _insert(alice, 3, 3)
++    assert not resting.error_message
++    assert _insert(alice, 4, 1).error_message
++    incoming = _insert(bob, 5, 1, common.SELL)
++    assert incoming.traded_quantity == 1 and not incoming.error_message
++    assert bob.read(common.EXEC_ON_TRADE, execution.OnTrade).quantity == 1
++    assert alice.read(common.EXEC_ON_TRADE, execution.OnTrade).quantity == 1
++    replacement = _insert(alice, 6, 1)
++    assert not replacement.error_message
++    _cancel(alice, 7, replacement.order_id)
++    _cancel(alice, 8, resting.order_id)
++    for request_id in range(10, 30, 2):
++        order = _insert(alice, request_id, 3)
++        assert not order.error_message
++        _cancel(alice, request_id + 1, order.order_id)
++
++
++def test_real_tcp_corruption_disconnect_and_configuration_survival(exchange):
++    alice, new_client, _users, process = exchange
++    _set_instrument(alice, 0.3)
++    alice.send(common.RISK_GET_USER_LIMITS_REQUEST, b"\xff" * 20)
++    rejection = alice.read(common.RISK_GET_USER_LIMITS_RESPONSE, risk.GetUserRiskLimitsResponse)
++    assert rejection.request_id == 0 and rejection.error_message
++    alice.send(common.RISK_GET_USER_LIMITS_REQUEST, risk.GetUserRiskLimitsRequest(request_id=50))
++    assert not alice.read(common.RISK_GET_USER_LIMITS_RESPONSE, risk.GetUserRiskLimitsResponse).error_message
++    for _ in range(5):
++        client = new_client()
++        client.sock.close()
++    unknown = new_client()
++    unknown.send(9999, b"")
++    assert unknown.sock.recv(1) == b""
++    alice.sock.close()
++    reconnect = new_client()
++    reconnect.send(common.RISK_GET_INSTRUMENT_LIMITS_REQUEST, risk.GetInstrumentRiskLimitsRequest(request_id=51))
++    settings = reconnect.read(common.RISK_GET_INSTRUMENT_LIMITS_RESPONSE, risk.GetInstrumentRiskLimitsResponse)
++    assert settings.risk_limits_by_instrument["AAPL"].max_outstanding_amount == 0.3
++    assert process.poll() is None
++
++
++def test_real_tcp_pipelined_inserts_observe_reserved_or_live_budget(exchange):
++    client, _new_client, _users, _process = exchange
++    client.send(common.RISK_SET_USER_LIMITS_REQUEST, risk.SetUserRiskLimitsRequest(
++        request_id=2, user_risk_limits=risk.UserRiskLimits(max_outstanding_quantity=100)))
++    assert not client.read(common.RISK_SET_USER_LIMITS_RESPONSE, risk.SetUserRiskLimitsResponse).error_message
++    for request_id in (3, 4):
++        client.send(common.EXEC_INSERT_ORDER_REQUEST, execution.InsertOrderRequest(
++            request_id=request_id, instrument_symbol="AAPL", price=0.1, quantity=60))
++    replies = [client.read(common.EXEC_INSERT_ORDER_RESPONSE, execution.InsertOrderResponse) for _ in range(2)]
++    by_id = {response.request_id: response for response in replies}
++    assert not by_id[3].error_message
++    assert by_id[4].error_message
++
++
++@pytest.mark.parametrize("close_method", ["socket", "unknown_message"])
++def test_real_disconnect_cancels_resting_order_and_restores_capacity(exchange, close_method):
++    alice, new_client, _users, process = exchange
++    _set_instrument(alice, 0.3)
++    original = _insert(alice, 3, 3)
++    assert not original.error_message
++    if close_method == "unknown_message":
++        alice.send(9999, b"")
++        assert alice.sock.recv(1) == b""
++    alice.sock.close()
++
++    reconnect = new_client()
++    deadline = time.monotonic() + 3
++    request_id = 10
++    while True:
++        replacement = _insert(reconnect, request_id, 3)
++        if not replacement.error_message:
++            break
++        assert time.monotonic() < deadline, "Disconnect cancellation did not restore risk capacity"
++        request_id += 1
++        time.sleep(0.01)
++    assert replacement.order_id != original.order_id
++
++    bob = new_client("bob")
++    incoming = _insert(bob, 100, 4, common.SELL)
++    assert not incoming.error_message
++    assert incoming.traded_quantity == 3
++    maker_trade = reconnect.read(common.EXEC_ON_TRADE, execution.OnTrade)
++    taker_trade = bob.read(common.EXEC_ON_TRADE, execution.OnTrade)
++    assert maker_trade.order_id == replacement.order_id
++    assert maker_trade.quantity == taker_trade.quantity == 3
++    assert not maker_trade.is_aggressive and taker_trade.is_aggressive
++    assert process.poll() is None

@@ -1,0 +1,238 @@
+diff --git a/src/execution/client_handler.py b/src/execution/client_handler.py
+--- a/src/execution/client_handler.py
++++ b/src/execution/client_handler.py
+@@ -553,7 +553,10 @@
+             if Service.RISK_LIMITS not in self.services:
+                 raise ValueError("User does not have RISK_LIMITS service")
+             if message_type == common_pb2.RISK_GET_USER_LIMITS_REQUEST:
+-                response.user_risk_limits.CopyFrom(self._user_limits_to_proto(manager.get_user_limits(self.username)))
++                limits = manager.user_limits.get(self.username)
++                if limits is None:
++                    raise ValueError("User risk limits are not set")
++                response.user_risk_limits.CopyFrom(self._user_limits_to_proto(limits))
+             elif message_type == common_pb2.RISK_GET_INSTRUMENT_LIMITS_REQUEST:
+                 for symbol, limits in manager.get_instrument_limits(self.username).items():
+                     response.risk_limits_by_instrument[symbol].CopyFrom(self._instrument_limits_to_proto(limits))
+diff --git a/src/execution/risk_limit_store.py b/src/execution/risk_limit_store.py
+--- a/src/execution/risk_limit_store.py
++++ b/src/execution/risk_limit_store.py
+@@ -40,13 +40,15 @@
+         instruments: dict[tuple[str, str], InstrumentLimits] = {}
+         for username, settings in saved["users"].items():
+             if (not username or not isinstance(settings, dict)
+-                    or set(settings) != {"user_limits", "instruments"}
++                    or "instruments" not in settings
++                    or set(settings) - {"user_limits", "instruments"}
+                     or not isinstance(settings["instruments"], dict)):
+                 raise ValueError("Invalid saved user risk settings")
+-            user = settings["user_limits"]
+-            if not isinstance(user, dict) or set(user) != {"max_outstanding_quantity", "message_rate_rolling_limit"}:
+-                raise ValueError("Invalid saved user limits")
+-            users[username] = UserLimits(user["max_outstanding_quantity"], self._rolling(user["message_rate_rolling_limit"]))
++            if "user_limits" in settings:
++                user = settings["user_limits"]
++                if not isinstance(user, dict) or set(user) != {"max_outstanding_quantity", "message_rate_rolling_limit"}:
++                    raise ValueError("Invalid saved user limits")
++                users[username] = UserLimits(user["max_outstanding_quantity"], self._rolling(user["message_rate_rolling_limit"]))
+             for symbol, limits in settings["instruments"].items():
+                 if (not symbol or not isinstance(limits, dict) or set(limits) != {
+                     "max_outstanding_quantity", "max_outstanding_amount_units",
+@@ -68,10 +70,11 @@
+         users = {}
+         for username in set(user_limits) | {owner for owner, _ in instrument_limits}:
+             users[username] = {
+-                "user_limits": asdict(user_limits.get(username, UserLimits())),
+                 "instruments": {symbol: asdict(limits)
+                                 for (owner, symbol), limits in instrument_limits.items() if owner == username},
+             }
++            if username in user_limits:
++                users[username]["user_limits"] = asdict(user_limits[username])
+         document["risk_limits"] = {"version": 1, "amount_scale": AMOUNT_SCALE, "users": users}
+         temporary: str | None = None
+         try:
+diff --git a/src/application/data_file_schema.json b/src/application/data_file_schema.json
+--- a/src/application/data_file_schema.json
++++ b/src/application/data_file_schema.json
+@@ -175,7 +175,6 @@
+                             }
+                         },
+                         "required": [
+-                            "user_limits",
+                             "instruments"
+                         ],
+                         "additionalProperties": false
+diff --git a/tests/execution/test_risk_integration.py b/tests/execution/test_risk_integration.py
+--- a/tests/execution/test_risk_integration.py
++++ b/tests/execution/test_risk_integration.py
+@@ -181,11 +181,11 @@
+     second = h.client()
+     defaults = h.call(first, common.RISK_GET_USER_LIMITS_REQUEST,
+                       risk.GetUserRiskLimitsRequest(request_id=11), risk.GetUserRiskLimitsResponse)
+-    assert defaults.user_risk_limits.max_outstanding_quantity == 0
+-    assert defaults.user_risk_limits == risk.UserRiskLimits()
+-    assert not defaults.user_risk_limits.HasField("message_rate_rolling_limit")
++    assert defaults.error_message == "User risk limits are not set"
++    assert not defaults.HasField("user_risk_limits")
+     defaults = h.call(first, common.RISK_GET_INSTRUMENT_LIMITS_REQUEST,
+                       risk.GetInstrumentRiskLimitsRequest(request_id=12), risk.GetInstrumentRiskLimitsResponse)
++    assert not defaults.error_message
+     assert not defaults.risk_limits_by_instrument
+     assert not h.set_user(first, 100, 20, 5).error_message
+     assert not h.set_instrument(first, max_outstanding_amount=0.1 + 0.2).error_message
+@@ -746,13 +746,18 @@
+     (0, 0, 10, True),
+     (100, 3, 10, True),
+ ])
+-def test_get_user_limits_uses_canonical_default_message(h, quantity, rate, window, configured):
++def test_get_user_limits_distinguishes_missing_configuration_from_zero_limits(h, quantity, rate, window, configured):
+     client = h.client()
+     if configured:
+         assert not h.set_user(client, quantity, rate, window).error_message
+     response = h.call(client, common.RISK_GET_USER_LIMITS_REQUEST,
+                       risk.GetUserRiskLimitsRequest(request_id=71), risk.GetUserRiskLimitsResponse)
++    if not configured:
++        assert response.error_message == "User risk limits are not set"
++        assert not response.HasField("user_risk_limits")
++        return
+     assert not response.error_message
++    assert response.HasField("user_risk_limits")
+     expected = risk.UserRiskLimits(max_outstanding_quantity=quantity)
+     if rate or window:
+         expected.message_rate_rolling_limit.CopyFrom(
+@@ -764,7 +769,7 @@
+ 
+ 
+ @pytest.mark.parametrize("settings", ["all_zero", "quantity_only", "instrument_only"])
+-def test_get_user_limits_canonical_defaults_survive_persistence_reload(h, settings):
++def test_get_user_limits_preserves_configuration_presence_after_reload(h, settings):
+     client = h.client()
+     if settings == "instrument_only":
+         assert not h.set_instrument(client, max_outstanding_quantity=12).error_message
+@@ -776,7 +781,17 @@
+     reconnect = h.client()
+     response = h.call(reconnect, common.RISK_GET_USER_LIMITS_REQUEST,
+                       risk.GetUserRiskLimitsRequest(request_id=72), risk.GetUserRiskLimitsResponse)
++    if settings == "instrument_only":
++        assert response.error_message == "User risk limits are not set"
++        assert not response.HasField("user_risk_limits")
++        instrument_response = h.call(reconnect, common.RISK_GET_INSTRUMENT_LIMITS_REQUEST,
++                                     risk.GetInstrumentRiskLimitsRequest(request_id=73),
++                                     risk.GetInstrumentRiskLimitsResponse)
++        assert not instrument_response.error_message
++        assert instrument_response.risk_limits_by_instrument["AAPL"].max_outstanding_quantity == 12
++        return
+     assert not response.error_message
++    assert response.HasField("user_risk_limits")
+     expected_quantity = 100 if settings == "quantity_only" else 0
+     assert response.user_risk_limits == risk.UserRiskLimits(max_outstanding_quantity=expected_quantity)
+     assert not response.user_risk_limits.HasField("message_rate_rolling_limit")
+@@ -835,3 +850,54 @@
+     assert not h.component.pending_requests
+     with pytest.raises(socket.timeout):
+         read_message(h.backend)
++
++
++def test_missing_user_limits_error_does_not_disable_trading_or_instrument_get(h):
++    client = h.client()
++    original = h.path.read_bytes()
++    for request_id in (81, 82):
++        response = h.call(client, common.RISK_GET_USER_LIMITS_REQUEST,
++                          risk.GetUserRiskLimitsRequest(request_id=request_id), risk.GetUserRiskLimitsResponse)
++        assert response.error_message == "User risk limits are not set"
++        assert not response.HasField("user_risk_limits")
++        if request_id == 81:
++            h.ack(h.insert(client, 2))
++    instruments = h.call(client, common.RISK_GET_INSTRUMENT_LIMITS_REQUEST,
++                         risk.GetInstrumentRiskLimitsRequest(request_id=83), risk.GetInstrumentRiskLimitsResponse)
++    assert not instruments.error_message
++    assert not instruments.risk_limits_by_instrument
++    assert h.manager.user_limits == {}
++    assert h.manager.user_outstanding["alice"] == 2
++    assert h.path.read_bytes() == original
++
++
++def test_user_limit_configuration_presence_is_isolated_and_persisted(h):
++    alice, bob = h.client(), h.client("bob")
++    assert not h.set_user(alice).error_message
++    assert not h.set_instrument(bob, max_outstanding_quantity=12).error_message
++    users, instruments = h.component.risk_limit_store.load_all()
++    assert users == {"alice": UserLimits()}
++    h.manager = RiskManager(users, instruments, clock=lambda: 0)
++    h.component.risk_manager = h.manager
++    configured = h.call(alice, common.RISK_GET_USER_LIMITS_REQUEST,
++                        risk.GetUserRiskLimitsRequest(request_id=84), risk.GetUserRiskLimitsResponse)
++    assert not configured.error_message
++    assert configured.HasField("user_risk_limits")
++    assert configured.user_risk_limits == risk.UserRiskLimits()
++    missing = h.call(bob, common.RISK_GET_USER_LIMITS_REQUEST,
++                     risk.GetUserRiskLimitsRequest(request_id=85), risk.GetUserRiskLimitsResponse)
++    assert missing.error_message == "User risk limits are not set"
++    assert not missing.HasField("user_risk_limits")
++
++
++def test_failed_user_limit_set_does_not_create_configuration(h):
++    client = h.client()
++    original = h.path.read_bytes()
++    with patch.object(h.component.risk_limit_store, "save", side_effect=OSError("disk failure")):
++        assert h.set_user(client, quantity=100).error_message
++    response = h.call(client, common.RISK_GET_USER_LIMITS_REQUEST,
++                      risk.GetUserRiskLimitsRequest(request_id=86), risk.GetUserRiskLimitsResponse)
++    assert response.error_message == "User risk limits are not set"
++    assert not response.HasField("user_risk_limits")
++    assert h.manager.user_limits == {}
++    assert h.path.read_bytes() == original
+diff --git a/tests/execution/test_risk_limit_store.py b/tests/execution/test_risk_limit_store.py
+--- a/tests/execution/test_risk_limit_store.py
++++ b/tests/execution/test_risk_limit_store.py
+@@ -79,3 +79,36 @@
+     RiskLimitStore(document).save({"alice": UserLimits()}, {("alice", "AAPL"): InstrumentLimits()})
+     schema = json.loads(Path("src/application/data_file_schema.json").read_text())
+     jsonschema.Draft202012Validator(schema).validate(json.loads(document.read_text()))
++
++
++def test_instrument_only_configuration_does_not_materialize_user_limits(document):
++    from pathlib import Path
++    import jsonschema
++    instruments = {("alice", "AAPL"): InstrumentLimits(max_outstanding_quantity=12)}
++    store = RiskLimitStore(document)
++    store.save({}, instruments)
++    saved = json.loads(document.read_text())
++    assert set(saved["risk_limits"]["users"]["alice"]) == {"instruments"}
++    assert store.load_all() == ({}, instruments)
++    schema = json.loads(Path("src/application/data_file_schema.json").read_text())
++    jsonschema.Draft202012Validator(schema).validate(saved)
++
++
++@pytest.mark.parametrize("settings", [
++    {"instruments": {}, "unexpected": 1},
++    {"instruments": {}, "user_limits": None},
++    {"user_limits": {"max_outstanding_quantity": 0,
++                     "message_rate_rolling_limit": {"limit": 0, "window_in_seconds": 0}}},
++    {"instruments": []},
++])
++def test_optional_user_limits_do_not_allow_invalid_saved_records(document, settings):
++    from pathlib import Path
++    import jsonschema
++    data = json.loads(document.read_text())
++    data["risk_limits"] = {"version": 1, "amount_scale": 10000, "users": {"alice": settings}}
++    document.write_text(json.dumps(data))
++    with pytest.raises(ValueError):
++        RiskLimitStore(document).load_all()
++    schema = json.loads(Path("src/application/data_file_schema.json").read_text())
++    with pytest.raises(jsonschema.ValidationError):
++        jsonschema.Draft202012Validator(schema).validate(data)
+diff --git a/tests/execution/test_risk_tcp.py b/tests/execution/test_risk_tcp.py
+--- a/tests/execution/test_risk_tcp.py
++++ b/tests/execution/test_risk_tcp.py
+@@ -180,7 +180,10 @@
+     rejection = alice.read(common.RISK_GET_USER_LIMITS_RESPONSE, risk.GetUserRiskLimitsResponse)
+     assert rejection.request_id == 0 and rejection.error_message
+     alice.send(common.RISK_GET_USER_LIMITS_REQUEST, risk.GetUserRiskLimitsRequest(request_id=50))
+-    assert not alice.read(common.RISK_GET_USER_LIMITS_RESPONSE, risk.GetUserRiskLimitsResponse).error_message
++    unset = alice.read(common.RISK_GET_USER_LIMITS_RESPONSE, risk.GetUserRiskLimitsResponse)
++    assert unset.request_id == 50
++    assert unset.error_message == "User risk limits are not set"
++    assert not unset.HasField("user_risk_limits")
+     for _ in range(5):
+         client = new_client()
+         client.sock.close()

@@ -1,0 +1,96 @@
+{
+  "components": [
+    {
+      "name": "admin",
+      "packageName": "admin",
+      "protocols": [
+        "admin"
+      ],
+      "authRequired": true,
+      "config": {
+        "logLevel": "DEBUG",
+        "logDirectory": "./logs",
+        "dataFilePath": "./data.json",
+        "listenOn": {
+          "host": "localhost",
+          "port": 9001
+        },
+        "connectTo": {
+          "order_book": {
+            "host": "localhost",
+            "port": 9100
+          }
+        }
+      }
+    },
+    {
+      "name": "order_book",
+      "packageName": "order-book",
+      "protocols": [
+        "order_book"
+      ],
+      "authRequired": false,
+      "config": {
+        "logLevel": "DEBUG",
+        "logDirectory": "./logs",
+        "dataFilePath": "./data.json",
+        "listenOn": {
+          "host": "localhost",
+          "port": 9100
+        }
+      }
+    },
+    {
+      "name": "info",
+      "packageName": "info-app",
+      "protocols": [
+        "info"
+      ],
+      "authRequired": true,
+      "config": {
+        "logLevel": "DEBUG",
+        "logDirectory": "./logs",
+        "dataFilePath": "./data.json",
+        "listenOn": {
+          "host": "localhost",
+          "port": 9101
+        },
+        "connectTo": {
+          "order_book": {
+            "host": "localhost",
+            "port": 9100
+          }
+        }
+      }
+    },
+    {
+      "name": "execution",
+      "packageName": "execution-app",
+      "protocols": [
+        "execution"
+      ],
+      "authRequired": true,
+      "config": {
+        "logLevel": "DEBUG",
+        "logDirectory": "./logs",
+        "dataFilePath": "./data.json",
+        "listenOn": {
+          "host": "localhost",
+          "port": 9200
+        },
+        "connectTo": {
+          "order_book": {
+            "host": "localhost",
+            "port": 9100
+          }
+        }
+      }
+    }
+  ],
+  "systemTests": [
+    "order_book",
+    "execution",
+    "info"
+  ],
+  "runPerformanceTests": true
+}

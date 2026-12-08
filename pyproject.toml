@@ -1,0 +1,41 @@
+[project]
+name = "optivex-challenge"
+version = "0.1.0"
+description = "Optivex Challenge"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "jsonschema>=4.26.0",
+    "protobuf>=7.34.0",
+    "pytest>=9.0.2",
+]
+
+[project.scripts]
+sample-app = "sample_app.main:main"
+execution-app = "execution.main:main"
+
+[dependency-groups]
+dev = [
+    "flake8>=7.3.0",
+    "flake8-mypy>=17.8.0",
+    "mypy>=1.19.1",
+    "mypy-protobuf>=5.0.0",
+    "types-jsonschema>=4.23.0.20241208",
+    "types-protobuf>=6.32.1.20260221",
+]
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+"application" = ["*.json"]
+
+[tool.uv]
+package = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[tool.mypy]
+exclude = "src/proto"

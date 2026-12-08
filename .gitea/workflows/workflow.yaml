@@ -1,0 +1,198 @@
+name: system-tests
+on:
+  push:
+    branches:
+      - release
+
+jobs:
+  system-tests:
+    runs-on: ck-runner
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        run: |
+          git clone "http://x:${{ github.token }}@${GITHUB_SERVER_URL#*://}/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}"
+
+      - name: Generate solution protos
+        run: |
+          uv venv /tmp/venv --python 3.13
+          uv pip install --python /tmp/venv/bin/python grpcio-tools
+          mkdir -p src/proto && touch src/proto/__init__.py
+          /tmp/venv/bin/python -m grpc_tools.protoc --proto_path=proto --python_out=src/proto proto/*.proto
+          find src/proto -name "*_pb2.py" -exec sed -i 's/^import \([^ ]*\)_pb2 as \([^ ]*\)$/from . import \1_pb2 as \2/' {} \;
+
+      - name: Install solution and system tests
+        run: |
+          uv pip install --python /tmp/venv/bin/python . /opt/ck/*.whl
+
+      - name: Run system tests
+        run: |
+          mkdir -p logs
+          cat > show_results.py << 'SCRIPT'
+          import xml.etree.ElementTree as ET, sys
+          xml_path = sys.argv[1]
+          label = sys.argv[2]
+          filter_module = sys.argv[3] if len(sys.argv) > 3 else None
+          tree = ET.parse(xml_path)
+          root = tree.getroot()
+          passed_tests = []
+          failed_tests = []
+          for tc in root.iter('testcase'):
+              classname = tc.get('classname', '')
+              if filter_module and filter_module not in classname:
+                  continue
+              name = tc.get('name', 'unknown')
+              if tc.find('failure') is not None or tc.find('error') is not None:
+                  failed_tests.append(f'  {classname}::{name}')
+              else:
+                  passed_tests.append(f'  {classname}::{name}')
+          total = len(passed_tests) + len(failed_tests)
+          print(f'{label}: {len(passed_tests)}/{total} passed')
+          print()
+          if passed_tests:
+              print('Passed:')
+              for t in sorted(passed_tests):
+                  print(t)
+              print()
+          if failed_tests:
+              print('Failed:')
+              for t in sorted(failed_tests):
+                  print(t)
+          sys.exit(1 if failed_tests else 0)
+          SCRIPT
+          # -P: skip cwd on sys.path so the wheel's tests package wins over ./tests
+          TESTS_DIR=$(/tmp/venv/bin/python -P -c 'import tests, pathlib; print(pathlib.Path(tests.__file__).parent)')
+          # Performance tests run only when the deployment config declares ALL
+          # system tests (order_book, info, execution, risk_limits); otherwise
+          # only the correctness suite (easy/medium/hard) runs.
+          MARKERS="easy or medium or hard"
+          # Performance suite runs only when the student opts in
+          # (runPerformanceTests: true) AND all four system tests are declared.
+          if /tmp/venv/bin/python - "$PWD/deployment_config.json" <<'PYGATE'
+          import json, sys
+          cfg = json.load(open(sys.argv[1]))
+          required = {"order_book", "info", "execution", "risk_limits"}
+          all_present = set(cfg.get("systemTests", [])) >= required
+          enabled = cfg.get("runPerformanceTests", False) is True
+          if enabled and all_present:
+              print("runPerformanceTests enabled and all system tests declared -> including performance")
+              sys.exit(0)
+          if not enabled:
+              print("runPerformanceTests not enabled in deployment_config.json -> skipping performance")
+          else:
+              print("runPerformanceTests enabled but not all system tests declared -> skipping performance")
+          sys.exit(1)
+          PYGATE
+          then
+            MARKERS="$MARKERS or performance"
+          fi
+          cat > ci_log_labels.py << 'PLUGIN'
+          import os, re
+          import pytest
+          from optivex_tests.test_infra import constants
+
+          @pytest.hookimpl(hookwrapper=True)
+          def pytest_runtest_setup(item):
+              cls = item.cls.__name__ if item.cls else "NoClass"
+              safe = re.sub(r"[^A-Za-z0-9.\[\]=,_ -]", "_", f"{cls}.{item.name}")
+              constants.LOG_DIRECTORY = os.path.join("logs", safe)
+              os.makedirs(constants.LOG_DIRECTORY, exist_ok=True)
+              yield
+          PLUGIN
+          # --tb=no: pass/fail only, no tracebacks in student-visible logs.
+          /tmp/venv/bin/python -m pytest "$TESTS_DIR" \
+            -p ci_log_labels \
+            -n 6 \
+            --venv-path=/tmp/venv \
+            --deployment-config="$PWD/deployment_config.json" \
+            --junit-xml=logs/results.xml \
+            -q --tb=no \
+            -W error::pytest.PytestUnhandledThreadExceptionWarning \
+            -m "$MARKERS" \
+            || true
+
+      - name: Order Book results
+        if: always()
+        run: /tmp/venv/bin/python show_results.py logs/results.xml "Order Book" test_order_book_system || true
+
+      - name: Info results
+        if: always()
+        run: /tmp/venv/bin/python show_results.py logs/results.xml "Info" test_info_system || true
+
+      - name: Execution results
+        if: always()
+        run: /tmp/venv/bin/python show_results.py logs/results.xml "Execution" test_execution_system || true
+
+      - name: Risk Limits results
+        if: always()
+        run: /tmp/venv/bin/python show_results.py logs/results.xml "Risk Limits" test_risk_limits_system || true
+
+      - name: Performance results
+        if: always()
+        run: /tmp/venv/bin/python show_results.py logs/results.xml "Performance" test_performance || true
+
+      - name: Summary
+        if: always()
+        run: |
+          /tmp/venv/bin/python -c "
+          import xml.etree.ElementTree as ET, sys
+          tree = ET.parse('logs/results.xml')
+          root = tree.getroot()
+          suites = root.findall('testsuite') if root.tag == 'testsuites' else [root]
+          total = sum(int(s.get('tests', 0)) for s in suites)
+          failures = sum(int(s.get('failures', 0)) + int(s.get('errors', 0)) for s in suites)
+          print(f'=== {total - failures}/{total} passed, {failures} failed ===')
+          sys.exit(1 if failures > 0 else 0)
+          "
+
+      - name: Component logs
+        if: always()
+        run: |
+          cat > print_component_logs.py << 'RENDER'
+          import hashlib, os, re, xml.etree.ElementTree as ET
+
+          LOGS, XML, BUDGET, TAIL = "logs", "logs/results.xml", 2_000_000, 60
+
+          def safe(name): return re.sub(r"[^A-Za-z0-9.\[\]=,_ -]", "_", name)
+
+          def tag(d): return "Test " + hashlib.md5(d.encode()).hexdigest()[:8]
+
+          dir_name, failed = {}, set()
+          if os.path.exists(XML):
+              for tc in ET.parse(XML).getroot().iter("testcase"):
+                  cls, name = tc.get("classname", ""), tc.get("name", "")
+                  d = safe(f"{cls.rsplit('.', 1)[-1]}.{name}")
+                  dir_name[d] = name
+                  if tc.find("failure") is not None or tc.find("error") is not None:
+                      failed.add(d)
+
+          dirs = [d for d in os.listdir(LOGS) if os.path.isdir(os.path.join(LOGS, d))] if os.path.isdir(LOGS) else []
+          dirs.sort(key=lambda d: (d not in failed, -os.path.getmtime(os.path.join(LOGS, d))))
+
+          budget, omitted = BUDGET, 0
+          for d in dirs:
+              if budget <= 0:
+                  omitted += 1
+                  continue
+              files = sorted(f for f in os.listdir(os.path.join(LOGS, d)) if f.endswith(".log"))
+              mark = "FAILED " if d in failed else ""
+              print(f"::group::{mark}{tag(d)}  ({len(files)} component logs)")
+              for f in files:
+                  path = os.path.join(LOGS, d, f)
+                  lines = open(path, errors="replace").readlines()
+                  print(f"----- {f.rsplit('_', 2)[0]} ({len(lines)} lines, last {TAIL} shown) -----")
+                  chunk = "".join(lines[-TAIL:])
+                  t_ = tag(d).replace(" ", "_")
+                  chunk = chunk.replace(d, t_)
+                  if dir_name.get(d):
+                      chunk = chunk.replace(dir_name[d], t_)
+                  print(chunk, end="")
+                  budget -= len(chunk)
+              print("::endgroup::")
+          if omitted:
+              print(f"(size cap reached: logs for {omitted} tests omitted)")
+          if not dirs:
+              print("No component logs were produced.")
+          RENDER
+          /tmp/venv/bin/python print_component_logs.py

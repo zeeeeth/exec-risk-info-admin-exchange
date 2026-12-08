@@ -1,0 +1,210 @@
+diff --git a/src/execution/client_handler.py b/src/execution/client_handler.py
+--- a/src/execution/client_handler.py
++++ b/src/execution/client_handler.py
+@@ -516,13 +516,15 @@
+ 
+     @staticmethod
+     def _user_limits_to_proto(value: UserLimits):
+-        return risk_limits_pb2.UserRiskLimits(
++        result = risk_limits_pb2.UserRiskLimits(
+             max_outstanding_quantity=value.max_outstanding_quantity,
+-            message_rate_rolling_limit=risk_limits_pb2.RollingWindowLimit(
+-                limit=value.message_rate_rolling_limit.limit,
+-                window_in_seconds=value.message_rate_rolling_limit.window_in_seconds,
+-            ),
+         )
++        rolling = value.message_rate_rolling_limit
++        if rolling.limit or rolling.window_in_seconds:
++            result.message_rate_rolling_limit.CopyFrom(risk_limits_pb2.RollingWindowLimit(
++                limit=rolling.limit, window_in_seconds=rolling.window_in_seconds,
++            ))
++        return result
+ 
+     @staticmethod
+     def _instrument_limits_to_proto(value: InstrumentLimits):
+diff --git a/src/execution/risk_manager.py b/src/execution/risk_manager.py
+--- a/src/execution/risk_manager.py
++++ b/src/execution/risk_manager.py
+@@ -175,9 +175,9 @@
+         now = self.clock() if now_ns is None else now_ns
+         metric = self.message_windows.setdefault(username, WindowMetric())
+         metric.expire(now, limit.window_in_seconds)
++        if metric.total >= limit.limit:
++            return "User message-rate rolling limit exceeded"
+         metric.append(now, 1)
+-        if metric.total > limit.limit:
+-            return "User message-rate rolling limit exceeded"
+         return None
+ 
+     def exposure_for(self, username: str, symbol: str) -> Exposure:
+diff --git a/tests/execution/test_risk_manager.py b/tests/execution/test_risk_manager.py
+--- a/tests/execution/test_risk_manager.py
++++ b/tests/execution/test_risk_manager.py
+@@ -89,20 +89,33 @@
+     for second in (0, 3, 6):
+         clock.at(second)
+         assert risk.check_message_attempt("alice") is None
++    for second in (7, 8):
++        clock.at(second)
++        assert risk.check_message_attempt("alice") is not None
++    clock.now = 10_000_000_000 - 1
++    assert risk.check_message_attempt("alice") is not None
++    assert [e.timestamp_ns for e in risk.message_windows["alice"].entries] == [0, 3_000_000_000, 6_000_000_000]
+     clock.at(10)
+     assert risk.check_message_attempt("alice") is None
+     assert [e.timestamp_ns for e in risk.message_windows["alice"].entries] == [3_000_000_000, 6_000_000_000, 10_000_000_000]
++    clock.now += 1
++    assert risk.check_message_attempt("alice") is not None
++    assert risk.message_windows["alice"].total == 3
+     clock.at(13)
+     assert risk.check_message_attempt("alice") is None
+ 
+ 
+-def test_rate_rejected_attempt_counts_until_expiry():
++def test_rate_rejected_attempt_does_not_count_or_extend_expiry():
+     clock = Clock()
+     risk = RiskManager(clock=clock)
+     risk.set_user_limits("alice", UserLimits(message_rate_rolling_limit=RollingLimit(1, 10)))
+     assert risk.check_message_attempt("alice") is None
+     assert risk.check_message_attempt("alice") is not None
+-    assert risk.message_windows["alice"].total == 2
++    for second in (1, 5, 9):
++        clock.at(second)
++        assert risk.check_message_attempt("alice") is not None
++    assert risk.message_windows["alice"].total == 1
++    assert [entry.timestamp_ns for entry in risk.message_windows["alice"].entries] == [0]
+     assert risk.check_message_attempt("bob") is None
+     clock.at(10)
+     assert risk.check_message_attempt("alice") is None
+diff --git a/tests/execution/test_risk_integration.py b/tests/execution/test_risk_integration.py
+--- a/tests/execution/test_risk_integration.py
++++ b/tests/execution/test_risk_integration.py
+@@ -182,6 +182,8 @@
+     defaults = h.call(first, common.RISK_GET_USER_LIMITS_REQUEST,
+                       risk.GetUserRiskLimitsRequest(request_id=11), risk.GetUserRiskLimitsResponse)
+     assert defaults.user_risk_limits.max_outstanding_quantity == 0
++    assert defaults.user_risk_limits == risk.UserRiskLimits()
++    assert not defaults.user_risk_limits.HasField("message_rate_rolling_limit")
+     defaults = h.call(first, common.RISK_GET_INSTRUMENT_LIMITS_REQUEST,
+                       risk.GetInstrumentRiskLimitsRequest(request_id=12), risk.GetInstrumentRiskLimitsResponse)
+     assert not defaults.risk_limits_by_instrument
+@@ -280,7 +282,7 @@
+     assert not h.component.pending_requests
+ 
+ 
+-def test_message_attempts_include_local_and_rate_rejected_cancellations_but_not_gets(h):
++def test_message_attempts_count_local_rejections_but_not_rate_rejections_or_gets(h):
+     client = h.client()
+     h.set_user(client, rate=1, window=10)
+     h.insert(client, symbol="UNKNOWN", reject=True)
+@@ -288,7 +290,7 @@
+     assert "message-rate" in response.error_message
+     h.call(client, common.RISK_GET_USER_LIMITS_REQUEST,
+            risk.GetUserRiskLimitsRequest(request_id=99), risk.GetUserRiskLimitsResponse)
+-    assert h.manager.message_windows["alice"].total == 2
++    assert h.manager.message_windows["alice"].total == 1
+     assert not h.component.pending_requests
+ 
+ 
+@@ -735,3 +737,101 @@
+     assert not h.component.order_routes
+     assert not h.component.pending_requests
+     assert all(quantity == 0 for quantity in h.manager.user_outstanding.values())
++
++
++@pytest.mark.parametrize("quantity,rate,window,configured", [
++    (0, 0, 0, False),
++    (0, 0, 0, True),
++    (100, 0, 0, True),
++    (0, 0, 10, True),
++    (100, 3, 10, True),
++])
++def test_get_user_limits_uses_canonical_default_message(h, quantity, rate, window, configured):
++    client = h.client()
++    if configured:
++        assert not h.set_user(client, quantity, rate, window).error_message
++    response = h.call(client, common.RISK_GET_USER_LIMITS_REQUEST,
++                      risk.GetUserRiskLimitsRequest(request_id=71), risk.GetUserRiskLimitsResponse)
++    assert not response.error_message
++    expected = risk.UserRiskLimits(max_outstanding_quantity=quantity)
++    if rate or window:
++        expected.message_rate_rolling_limit.CopyFrom(
++            risk.RollingWindowLimit(limit=rate, window_in_seconds=window))
++    assert response.user_risk_limits == expected
++    assert response.user_risk_limits.HasField("message_rate_rolling_limit") == bool(rate or window)
++    if quantity == rate == window == 0:
++        assert response.user_risk_limits.SerializeToString() == b""
++
++
++@pytest.mark.parametrize("settings", ["all_zero", "quantity_only", "instrument_only"])
++def test_get_user_limits_canonical_defaults_survive_persistence_reload(h, settings):
++    client = h.client()
++    if settings == "instrument_only":
++        assert not h.set_instrument(client, max_outstanding_quantity=12).error_message
++    else:
++        assert not h.set_user(client, 100 if settings == "quantity_only" else 0).error_message
++    users, instruments = h.component.risk_limit_store.load_all()
++    h.manager = RiskManager(users, instruments, clock=lambda: 0)
++    h.component.risk_manager = h.manager
++    reconnect = h.client()
++    response = h.call(reconnect, common.RISK_GET_USER_LIMITS_REQUEST,
++                      risk.GetUserRiskLimitsRequest(request_id=72), risk.GetUserRiskLimitsResponse)
++    assert not response.error_message
++    expected_quantity = 100 if settings == "quantity_only" else 0
++    assert response.user_risk_limits == risk.UserRiskLimits(max_outstanding_quantity=expected_quantity)
++    assert not response.user_risk_limits.HasField("message_rate_rolling_limit")
++
++
++def test_message_rate_partial_recovery_after_rejected_probes_across_connections(h):
++    first, second, unrelated = h.client(), h.client(), h.client("bob")
++    now = [0]
++    h.manager.clock = lambda: now[0]
++    assert not h.set_user(first, quantity=100, rate=3, window=10).error_message
++    assert not h.set_instrument(first,
++                                order_quantity_rolling_limit=risk.RollingWindowLimit(limit=100, window_in_seconds=10),
++                                order_amount_rolling_limit=risk.RollingWindowLimit(limit=100, window_in_seconds=10)).error_message
++    h.ack(h.insert(first, 5), order_id=500)
++    now[0] = 3_000_000_000
++    h.ack(h.insert(second, 7), order_id=501)
++    now[0] = 6_000_000_000
++    h.cancel_ack(h.cancel(first, order_id=500))
++    assert h.manager.user_outstanding["alice"] == 7
++
++    now[0] = 7_000_000_000
++    assert "message-rate" in h.insert(second, 2, reject=True).error_message
++    now[0] = 8_000_000_000
++    assert "message-rate" in h.cancel(first, order_id=501, reject=True).error_message
++    now[0] = 10_000_000_000 - 1
++    assert "message-rate" in h.insert(first, 2, reject=True).error_message
++    history = h.manager.message_windows["alice"]
++    assert history.total == 3
++    assert [entry.timestamp_ns for entry in history.entries] == [0, 3_000_000_000, 6_000_000_000]
++    assert h.manager.user_outstanding["alice"] == 7
++    assert h.manager.quantity_windows[("alice", "AAPL")].total == 12
++    assert h.manager.amount_windows[("alice", "AAPL")].total == 12_000
++    assert not h.component.pending_requests
++    h.ack(h.insert(unrelated, 1), order_id=600)
++
++    now[0] = 10_000_000_000
++    pending = h.insert(second, 2)
++    assert history.total == 3
++    assert [entry.timestamp_ns for entry in history.entries] == [3_000_000_000, 6_000_000_000, 10_000_000_000]
++    assert set(h.component.pending_requests) == {pending}
++    assert h.manager.user_outstanding["alice"] == 9
++    assert h.manager.quantity_windows[("alice", "AAPL")].total == 9
++    assert h.manager.amount_windows[("alice", "AAPL")].total == 9000
++    now[0] += 1
++    assert "message-rate" in h.cancel(second, order_id=501, reject=True).error_message
++    assert history.total == 3
++    assert set(h.component.pending_requests) == {pending}
++    assert h.manager.user_outstanding["alice"] == 9
++    h.ack(pending, order_id=502)
++
++    now[0] = 13_000_000_000
++    h.cancel_ack(h.cancel(first, order_id=501))
++    assert [entry.timestamp_ns for entry in history.entries] == [6_000_000_000, 10_000_000_000, 13_000_000_000]
++    assert h.manager.user_outstanding["alice"] == 2
++    assert h.manager.user_outstanding["bob"] == 1
++    assert not h.component.pending_requests
++    with pytest.raises(socket.timeout):
++        read_message(h.backend)
